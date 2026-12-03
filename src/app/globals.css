@@ -1,26 +1,77 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
+/*
+ * Tema Dominó (provisional): verde fieltro + marfil + dorado.
+ * Para cambiar colores o marca basta editar estas variables: toda la UI usa estos nombres.
+ */
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
+  --color-felt-950: #07221a;
+  --color-felt-900: #0b2e22;
+  --color-felt-800: #11402f;
+  --color-felt-700: #185840;
+  --color-ivory: #f5f0e1;
+  --color-ivory-dim: #c9c3b0;
+  --color-gold: #d4af37;
+  --color-gold-dark: #a8861f;
+  --color-danger: #e5604d;
+  --color-ok: #5fcf8a;
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+html {
+  background: var(--color-felt-950);
+  color-scheme: dark;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background: var(--color-felt-950);
+  color: var(--color-ivory);
+  font-family: var(--font-geist-sans), system-ui, sans-serif;
+  /* Sin el destello gris al tocar en móviles ni zoom por doble toque. */
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+/* ------------------------------------------------------------------ animaciones del juego */
+@keyframes tile-drop {
+  0% { opacity: 0; transform: translateY(-46px) scale(1.55) rotate(-10deg); }
+  55% { opacity: 1; transform: translateY(3px) scale(0.96) rotate(1.5deg); }
+  100% { opacity: 1; transform: none; }
+}
+@keyframes deal-up { /* mis fichas llegan desde el centro de la mesa */
+  0% { opacity: 0; transform: translate(0, -260px) scale(0.35) rotate(-30deg); }
+  70% { opacity: 1; transform: translate(0, 6px) scale(1.04) rotate(2deg); }
+  100% { opacity: 1; transform: none; }
+}
+@keyframes deal-down { /* las del rival, también desde el centro */
+  0% { opacity: 0; transform: translate(0, 220px) scale(0.35) rotate(25deg); }
+  100% { opacity: 1; transform: none; }
+}
+@keyframes slide-left { from { opacity: 0; transform: translateX(-130%); } to { opacity: 1; transform: none; } }
+@keyframes slide-right { from { opacity: 0; transform: translateX(130%); } to { opacity: 1; transform: none; } }
+@keyframes pop { 0% { opacity: 0; transform: scale(0.2); } 65% { opacity: 1; transform: scale(1.25); } 100% { opacity: 1; transform: scale(1); } }
+@keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes fade-out { from { opacity: 1; } to { opacity: 0; } }
+@keyframes spotlight { 0%, 100% { opacity: 0.55; transform: scale(1); } 50% { opacity: 0.95; transform: scale(1.12); } }
+@keyframes glow { 0%, 100% { text-shadow: 0 0 12px rgba(212, 175, 55, 0.55); } 50% { text-shadow: 0 0 30px rgba(255, 220, 110, 1), 0 0 60px rgba(212, 175, 55, 0.8); } }
+@keyframes confetti-fall {
+  0% { opacity: 1; transform: translate3d(0, -12vh, 0) rotate(0deg); }
+  100% { opacity: 0.9; transform: translate3d(var(--dx), 112vh, 0) rotate(var(--rot)); }
+}
+.anim-tile-drop { animation: tile-drop 0.5s cubic-bezier(0.2, 0.8, 0.3, 1) both; }
+.anim-deal-up { animation: deal-up 0.55s cubic-bezier(0.2, 0.8, 0.3, 1) both; }
+.anim-deal-down { animation: deal-down 0.5s cubic-bezier(0.2, 0.8, 0.3, 1) both; }
+.anim-slide-left { animation: slide-left 0.6s cubic-bezier(0.2, 0.9, 0.3, 1) both; }
+.anim-slide-right { animation: slide-right 0.6s cubic-bezier(0.2, 0.9, 0.3, 1) both; }
+.anim-pop { animation: pop 0.55s cubic-bezier(0.3, 1.4, 0.5, 1) both; }
+.anim-fade-in { animation: fade-in 0.5s ease-out both; }
+.anim-fade-out { animation: fade-out 0.4s ease-in both; }
+.anim-spotlight { animation: spotlight 2.4s ease-in-out infinite; }
+.anim-glow { animation: glow 1.8s ease-in-out infinite; }
+.anim-confetti { animation: confetti-fall var(--dur) linear var(--delay) infinite; }
+
+/* Quien prefiere menos movimiento (ajuste del sistema) ve todo sin animar. */
+@media (prefers-reduced-motion: reduce) {
+  [class*="anim-"] { animation-duration: 0.01ms !important; animation-delay: 0s !important; animation-iteration-count: 1 !important; }
 }

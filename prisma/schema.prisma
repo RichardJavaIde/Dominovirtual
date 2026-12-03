@@ -115,6 +115,7 @@ model User {
   bankAccount    BankAccount?
   deposits       DepositRequest[]
   withdrawals    WithdrawalRequest[]
+  notifications  Notification[]
 }
 
 model Account {
@@ -311,4 +312,20 @@ model AuditLog {
 
   @@index([entity, entityId])
   @@index([actorId, createdAt])
+}
+
+// Bandeja interna: avisos para usuarios y admins (correo/Telegram son canales extra, ver notify.ts)
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      String // ej. DEPOSIT_APPROVED, WITHDRAWAL_PENDING
+  title     String
+  body      String
+  link      String? // ruta interna, ej. /admin
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, readAt])
+  @@index([userId, createdAt])
 }

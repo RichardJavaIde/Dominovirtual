@@ -74,6 +74,8 @@ export interface HandState {
   hands: Tile[][];
   boneyard: Tile[];
   board: PlacedTile[];
+  /** Cuántas fichas se pusieron por la izquierda: es la posición, dentro de `board`, de la primera ficha jugada (el centro de la mesa). */
+  leftPlays: number;
   turn: number;
   starter: number;
   /** Ficha obligatoria para abrir (solo en la primera mano del match). */
@@ -138,6 +140,7 @@ export function createHand(opts: CreateHandOptions): HandState {
     hands,
     boneyard,
     board: [],
+    leftPlays: 0,
     turn: starter,
     starter,
     openingTile,
@@ -254,6 +257,7 @@ function doPlay(s: HandState, seat: number, tile: Tile, side?: Side): HandState 
       const other = mine[1] === l ? mine[0] : mine[1];
       placed = { tile: mine, left: other, right: l, seat };
       s.board.unshift(placed);
+      s.leftPlays++;
     } else {
       const other = mine[0] === r ? mine[1] : mine[0];
       placed = { tile: mine, left: r, right: other, seat };

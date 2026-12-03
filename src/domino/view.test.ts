@@ -34,3 +34,13 @@ describe("vista pública", () => {
     expect(getPublicView(b, 0).boneyardCount).toBe(0);
   });
 });
+
+describe("anchor en la vista pública", () => {
+  it("coincide con leftPlays y es el mismo para todos los asientos", () => {
+    const m = createMatch({ numPlayers: 2, rule: "BLOCK", target: "ONE_HAND" }, seededRng(7));
+    expect(getPublicView(m, 0).anchor).toBe(0);
+    m.hand.leftPlays = 3;
+    expect(getPublicView(m, 0).anchor).toBe(3);
+    expect(getPublicView(m, 1).anchor).toBe(3);
+  });
+});

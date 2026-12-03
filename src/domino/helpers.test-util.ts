@@ -9,6 +9,7 @@ export function makeHand(opts: Partial<HandState> & { hands: Tile[][] }): HandSt
     bonuses: NO_BONUSES,
     boneyard: [],
     board: [],
+    leftPlays: 0,
     turn: 0,
     starter: 0,
     openingTile: null,

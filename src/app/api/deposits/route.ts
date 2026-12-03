@@ -1,3 +1,4 @@
+import { apiError } from "@/server/error-report";
 import { auth } from "@/lib/auth";
 import { StorageError, MAX_PROOF_BYTES } from "@/server/storage";
 import { WalletError, createDeposit } from "@/server/wallet";
@@ -24,7 +25,6 @@ export async function POST(req: Request) {
     return Response.json({ id: dep.id, status: dep.status }, { status: 201 });
   } catch (e) {
     if (e instanceof WalletError || e instanceof StorageError) return Response.json({ error: e.message }, { status: 400 });
-    console.error("[api/deposits]", e);
-    return Response.json({ error: "Error interno" }, { status: 500 });
+    return apiError("api/deposits", e, session.user.id);
   }
 }

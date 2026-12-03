@@ -23,6 +23,8 @@ export interface PublicView {
   handNumber: number;
   handStatus: "playing" | "finished";
   board: PlacedTile[];
+  /** Posición en `board` de la primera ficha jugada (el centro de la mesa), para dibujarla siempre en el mismo sitio. */
+  anchor: number;
   myHand: Tile[];
   /** Solo cuántas fichas tiene cada asiento (el propio incluido). */
   tileCounts: number[];
@@ -56,6 +58,7 @@ export function getPublicView(match: MatchState, seat: number): PublicView {
     handNumber: match.handNumber,
     handStatus: h.status,
     board: h.board,
+    anchor: h.leftPlays,
     myHand: h.hands[seat],
     tileCounts: h.hands.map((x) => x.length),
     boneyardCount: h.rule === "DRAW" ? h.boneyard.length : 0,

@@ -12,8 +12,9 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { BANK_CODES, bankName } from "./banks";
 import { type Tx, getConfig, record, resetConfigCache } from "./ledger";
-import { esc, money, sendMail, template } from "./mailer";
-import { PERMISSIONS, adminEmailsWith, requirePermission } from "./permissions";
+import { esc, money } from "./mailer";
+import { notify } from "./notify";
+import { PERMISSIONS, requirePermission } from "./permissions";
 import { deleteProof, saveProof } from "./storage";
 
 const D = Prisma.Decimal;
@@ -38,8 +39,6 @@ export function parseMoney(v: unknown, label = "El monto"): Decimal {
 
 const audit = (tx: Tx, actorId: string, action: string, entity: string, entityId: string | null, data?: Prisma.InputJsonValue) =>
   tx.auditLog.create({ data: { actorId, action, entity, entityId, data } });
-
-const appUrl = () => process.env.APP_URL ?? "";
 
 // ================================================================ resumen
 
@@ -152,24 +151,24 @@ export async function createDeposit(
       data: { userId, platformAccountId: target.id, amountDeclared: amount, reference, proofKey: proof.key, proofMime: proof.mime },
       include: { user: { select: { email: true, name: true } } },
     });
-    sendMail({
-      to: dep.user.email,
+    notify({
+      to: { userId },
+      type: "DEPOSIT_RECEIVED",
       subject: "Recibimos tu solicitud de recarga",
-      html: template("Recarga en revisión", [
+      title: "Recarga en revisión",
+      lines: [
         `Recibimos tu comprobante por <b>${money(amount)}</b>.`,
-        "Un administrador lo revisará y te avisaremos por este medio cuando se acrediten tus créditos.",
-      ]),
+        "Un administrador lo revisará y te avisaremos cuando se acrediten tus créditos.",
+      ],
     });
-    void adminEmailsWith("REVIEW_DEPOSITS").then((to) =>
-      sendMail({
-        to,
-        subject: "Nueva solicitud de recarga",
-        html: template("Recarga pendiente", [
-          `<b>${esc(dep.user.name ?? dep.user.email)}</b> declara haber transferido <b>${money(amount)}</b>.`,
-          `Revísala en <a href="${appUrl()}/admin">el panel</a>.`,
-        ]),
-      }),
-    );
+    notify({
+      to: { admins: "REVIEW_DEPOSITS" },
+      type: "DEPOSIT_PENDING",
+      subject: "Nueva solicitud de recarga",
+      title: "Recarga pendiente",
+      lines: [`<b>${esc(dep.user.name ?? dep.user.email)}</b> declara haber transferido <b>${money(amount)}</b>.`],
+      link: "/admin/deposits",
+    });
     return dep;
   } catch (e) {
     await deleteProof(proof.key); // no dejamos archivos huérfanos
@@ -208,14 +207,16 @@ export async function reviewDeposit(adminId: string, id: string, decision: Depos
       await audit(tx, adminId, "DEPOSIT_APPROVED", "DepositRequest", id, { declared: dep.amountDeclared.toString(), credited: credits.toString() });
     }, TX_OPTS);
 
-    sendMail({
-      to: dep.user.email,
+    notify({
+      to: { userId: dep.userId },
+      type: "DEPOSIT_APPROVED",
       subject: "Recarga aprobada",
-      html: template("¡Recarga aprobada!", [
+      title: "¡Recarga aprobada!",
+      lines: [
         `Se acreditaron <b>${money(credits)}</b> a tu cuenta.`,
         ...(credits.equals(dep.amountDeclared) ? [] : [`Nota: declaraste ${money(dep.amountDeclared)}.`]),
         ...(note ? [`Mensaje del administrador: ${esc(note)}`] : []),
-      ]),
+      ],
     });
   } else {
     const reason = decision.reason?.trim();
@@ -228,10 +229,12 @@ export async function reviewDeposit(adminId: string, id: string, decision: Depos
       if (claimed.count === 0) throw new WalletError("Esta solicitud ya fue atendida");
       await audit(tx, adminId, "DEPOSIT_REJECTED", "DepositRequest", id, { reason });
     }, TX_OPTS);
-    sendMail({
-      to: dep.user.email,
+    notify({
+      to: { userId: dep.userId },
+      type: "DEPOSIT_REJECTED",
       subject: "Recarga rechazada",
-      html: template("Tu recarga no pudo aprobarse", [`Motivo: ${esc(reason)}`, "Puedes enviar una nueva solicitud con un comprobante legible."]),
+      title: "Tu recarga no pudo aprobarse",
+      lines: [`Motivo: ${esc(reason)}`, "Puedes enviar una nueva solicitud con un comprobante legible."],
     });
   }
   return prisma.depositRequest.findUniqueOrThrow({ where: { id } });
@@ -276,24 +279,24 @@ export async function createWithdrawal(userId: string, amountRaw: unknown) {
     return created;
   }, TX_OPTS);
 
-  sendMail({
-    to: w.user.email,
+  notify({
+    to: { userId },
+    type: "WITHDRAWAL_RECEIVED",
     subject: "Solicitud de retiro recibida",
-    html: template("Retiro en proceso", [
+    title: "Retiro en proceso",
+    lines: [
       `Retiramos <b>${money(amount)}</b> de tu saldo y lo depositaremos en tu cuenta de <b>${esc(bankName(w.bankCode))}</b> terminada en <b>${esc(w.accountNumber.slice(-4))}</b>.`,
       "Te avisaremos cuando se realice el depósito.",
-    ]),
+    ],
   });
-  void adminEmailsWith("REVIEW_WITHDRAWALS").then((to) =>
-    sendMail({
-      to,
-      subject: "Nueva solicitud de retiro",
-      html: template("Retiro pendiente", [
-        `<b>${esc(w.user.name ?? w.user.email)}</b> solicita retirar <b>${money(amount)}</b>.`,
-        `Atiéndela en <a href="${appUrl()}/admin">el panel</a>.`,
-      ]),
-    }),
-  );
+  notify({
+    to: { admins: "REVIEW_WITHDRAWALS" },
+    type: "WITHDRAWAL_PENDING",
+    subject: "Nueva solicitud de retiro",
+    title: "Retiro pendiente",
+    lines: [`<b>${esc(w.user.name ?? w.user.email)}</b> solicita retirar <b>${money(amount)}</b>.`],
+    link: "/admin/withdrawals",
+  });
   return w;
 }
 
@@ -322,13 +325,15 @@ export async function reviewWithdrawal(adminId: string, id: string, decision: Wi
       if (claimed.count === 0) throw new WalletError("Esta solicitud ya fue atendida");
       await audit(tx, adminId, "WITHDRAWAL_PAID", "WithdrawalRequest", id, { reference, amount: w.amount.toString() });
     }, TX_OPTS); // el saldo ya se retuvo al solicitar: aquí no se mueve nada
-    sendMail({
-      to: w.user.email,
+    notify({
+      to: { userId: w.userId },
+      type: "WITHDRAWAL_PAID",
       subject: "Retiro depositado",
-      html: template("¡Retiro realizado!", [
+      title: "¡Retiro realizado!",
+      lines: [
         `Depositamos <b>${money(w.amount)}</b> en tu cuenta de ${esc(bankName(w.bankCode))} (••••${esc(w.accountNumber.slice(-4))}).`,
         `Referencia: <b>${esc(reference)}</b>`,
-      ]),
+      ],
     });
   } else {
     const reason = decision.reason?.trim();
@@ -342,10 +347,12 @@ export async function reviewWithdrawal(adminId: string, id: string, decision: Wi
       await releaseHold(tx, w, adminId, "Retiro rechazado: monto devuelto");
       await audit(tx, adminId, "WITHDRAWAL_REJECTED", "WithdrawalRequest", id, { reason });
     }, TX_OPTS);
-    sendMail({
-      to: w.user.email,
+    notify({
+      to: { userId: w.userId },
+      type: "WITHDRAWAL_REJECTED",
       subject: "Retiro rechazado",
-      html: template("Tu retiro no pudo realizarse", [`Motivo: ${esc(reason)}`, `Devolvimos <b>${money(w.amount)}</b> a tu saldo.`]),
+      title: "Tu retiro no pudo realizarse",
+      lines: [`Motivo: ${esc(reason)}`, `Devolvimos <b>${money(w.amount)}</b> a tu saldo.`],
     });
   }
   return prisma.withdrawalRequest.findUniqueOrThrow({ where: { id } });
@@ -401,7 +408,13 @@ export async function setAdminAccess(actorId: string, targetId: string, access: 
   const permissions = access.role === "ADMIN" ? (perms as (typeof PERMISSIONS)[number][]) : [];
 
   return prisma.$transaction(async (tx) => {
+    // Candado: dos cambios de acceso a la vez se atienden uno tras otro, así la comprobación de abajo no se burla.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(8040001)`;
+    if (!(await tx.user.findUnique({ where: { id: targetId }, select: { id: true } }))) throw new WalletError("Usuario no encontrado");
     const u = await tx.user.update({ where: { id: targetId }, data: { role: access.role, permissions } });
+    // Siempre debe quedar alguien que pueda administrar accesos; si no, se deshace todo el cambio.
+    const managers = await tx.user.count({ where: { role: "ADMIN", permissions: { has: "MANAGE_ADMINS" } } });
+    if (managers === 0) throw new WalletError("Debe quedar al menos un administrador con permiso para gestionar accesos");
     await audit(tx, actorId, "ADMIN_ACCESS_CHANGED", "User", targetId, { role: access.role, permissions });
     return u;
   }, TX_OPTS);

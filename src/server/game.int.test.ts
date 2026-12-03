@@ -6,12 +6,12 @@ import "dotenv/config";
 import { createServer, type Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { io as connectClient, type Socket } from "socket.io-client";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { attachSocketServer } from "./socket";
 import { resetConfigCache } from "./ledger";
-import { setTiming, type RoomManager, type RoomSnapshot } from "./rooms";
+import { setTiming, type OpenRoom, type RoomManager, type RoomSnapshot } from "./rooms";
 import { signSocketToken } from "./socket-token";
 
 const D = (x: string | number) => new Prisma.Decimal(x);
@@ -166,6 +166,33 @@ describe.skipIf(!RUN)("E2E sockets + créditos (BD real)", () => {
     await p.waitFinished();
   }, 60_000);
 
+  it("PvE con meta larga: se puede elegir la meta contra La Casa y la partida se liquida una sola vez", async () => {
+    const uid = await makeUser(20);
+    const p = player(uid);
+    const seen: RoomSnapshot[] = []; // todos los estados que recibe el jugador, para revisar lo que pasa entre manos
+    p.socket.on("room:state", (s: RoomSnapshot) => seen.push(s));
+    const created = await p.emit("room:create", { mode: "PVE", rule: "BLOCK", bet: 2, target: "BEST_OF_3" });
+    expect(created.ok).toBe(true);
+    const started = await p.waitFor((s) => s.status === "ACTIVE" || s.status === "FINISHED");
+    expect(started.target).toBe("BEST_OF_3"); // ya no se fuerza "una mano"
+    expect(started.format).toBe("ONE_V_ONE"); // contra La Casa sigue siendo 1 vs 1
+
+    const done = await p.waitFinished();
+    expect(done.result!.kind === "DRAW" || done.result!.winnerTeam !== null).toBe(true);
+    const bal = (await balance(uid)).toString();
+    expect(["18", "20", "22"]).toContain(bal); // perdió 2, empató o ganó el bote de 4
+    expect(await prisma.transaction.count({ where: { userId: uid, type: { in: ["BET_WIN", "BET_REFUND"] } } })).toBeLessThanOrEqual(1);
+
+    // Entre manos el servidor manda el resultado de la mano y cuándo arranca la siguiente; jugando, no hay cuenta atrás.
+    const between = seen.filter((s) => s.view?.status === "between_hands");
+    expect(between.length).toBeGreaterThan(0); // a mejor de 3 siempre hay al menos una pausa
+    for (const s of between) {
+      expect(typeof s.nextHandAt).toBe("number");
+      expect(s.view!.handResult).not.toBeNull();
+    }
+    expect(seen.filter((s) => s.view?.status === "playing").every((s) => s.nextHandAt === null)).toBe(true);
+  }, 90_000);
+
   it("PvP 1v1: bloquea, paga el pozo con 2% de comisión o devuelve en empate", async () => {
     const [a, b] = [await makeUser(20), await makeUser(20)];
     const pa = player(a);
@@ -271,7 +298,11 @@ describe.skipIf(!RUN)("E2E sockets + créditos (BD real)", () => {
     await pb.emit("room:join", { code: created.code });
     await pa.waitFor((s) => s.status === "ACTIVE");
     await pb.waitFor((s) => s.status === "ACTIVE");
-    const jsonB = JSON.stringify(pb.state);
+    // Los marcadores ([0,0] al inicio) tienen la misma forma que la ficha 0-0: se quitan para no dar falsos positivos
+    // (el test fallaba al azar cuando el rival repartía el doble blanco). Aquí solo importan las fichas reales.
+    const { scores, handWins, tileCounts, ...tileData } = pb.state!.view!;
+    void scores; void handWins; void tileCounts;
+    const jsonB = JSON.stringify({ ...pb.state, view: tileData });
     for (const t of pa.state!.view!.myHand) expect(jsonB).not.toContain(JSON.stringify(t));
     expect(pb.state!.view!.tileCounts).toEqual([7, 7]);
     await manager.leaveRoom(a);
@@ -361,4 +392,80 @@ describe.skipIf(!RUN)("E2E sockets + créditos (BD real)", () => {
     expect(st.view!.numPlayers).toBe(4);
     await c.emit("room:leave");
   }, 30_000);
+
+  it("lobby: lista solo salas PvP públicas en espera, avisa en vivo y las saca al llenarse o cerrarse", async () => {
+    const w = await makeUser(0);
+    const [a, b, c, d, e] = [await makeUser(20), await makeUser(20), await makeUser(20), await makeUser(20), await makeUser(20)];
+    const watcher = player(w, false);
+    let latest: OpenRoom[] = [];
+    watcher.socket.on("lobby:rooms", (l: OpenRoom[]) => (latest = l));
+    const codes = () => latest.map((r) => r.code);
+
+    // sin suscribirse no llegan avisos; al suscribirse se recibe la lista actual
+    const watch = (await watcher.emit("lobby:watch")) as Ack & { rooms: OpenRoom[] };
+    expect(watch.ok).toBe(true);
+    expect(Array.isArray(watch.rooms)).toBe(true);
+
+    // sala pública: aparece con sus datos
+    const pa = player(a);
+    const pub = await pa.emit("room:create", { mode: "PVP", rule: "BLOCK", bet: 5 });
+    await vi.waitFor(() => expect(codes()).toContain(pub.code));
+    expect(latest.find((r) => r.code === pub.code)).toMatchObject({ bet: "5", taken: 1, capacity: 2, format: "ONE_V_ONE", rule: "BLOCK" });
+
+    // sala privada: nunca aparece, pero se puede entrar con el código
+    const pc = player(c);
+    const priv = await pc.emit("room:create", { mode: "PVP", rule: "BLOCK", bet: 5, private: true });
+    expect(priv.ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 300)); // da tiempo a que llegara un aviso si lo hubiera
+    expect(codes()).not.toContain(priv.code);
+    expect(manager.listOpenRooms().map((r) => r.code)).not.toContain(priv.code);
+    const pd = player(d);
+    expect((await pd.emit("room:join", { code: priv.code })).ok).toBe(true);
+
+    // al llenarse la pública, sale de la lista
+    const pb = player(b);
+    expect((await pb.emit("room:join", { code: pub.code })).ok).toBe(true);
+    await vi.waitFor(() => expect(codes()).not.toContain(pub.code));
+
+    // una sala cuyo creador sale también desaparece de la lista
+    const pe = player(e, false);
+    const tmp = await pe.emit("room:create", { mode: "PVP", rule: "DRAW", bet: 3, format: "TWO_V_TWO" });
+    await vi.waitFor(() => expect(latest.find((r) => r.code === tmp.code)).toMatchObject({ taken: 1, capacity: 4 }));
+    await pe.emit("room:leave");
+    await vi.waitFor(() => expect(codes()).not.toContain(tmp.code));
+
+    // dejar de mirar: ya no llegan avisos
+    await watcher.emit("lobby:unwatch");
+    const before = latest;
+    const again = await pe.emit("room:create", { mode: "PVP", rule: "BLOCK", bet: 3 });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(latest).toBe(before);
+    await pe.emit("room:leave");
+    expect(again.ok).toBe(true);
+
+    // las partidas llenas (privada y pública) terminan solas con los jugadores automáticos
+    await Promise.all([pa.waitFinished(), pb.waitFinished(), pc.waitFinished(), pd.waitFinished()]);
+  }, 90_000);
+
+  it("room:sync devuelve mi sala con equipos y caducidad; null si no estoy en ninguna", async () => {
+    const [a, b, c, d, x] = [await makeUser(20), await makeUser(20), await makeUser(20), await makeUser(20), await makeUser(20)];
+    const pa = player(a, false);
+    const outsider = player(x, false);
+    expect(((await outsider.emit("room:sync")) as Ack & { room: unknown }).room).toBeNull();
+
+    const created = await pa.emit("room:create", { mode: "PVP", format: "TWO_V_TWO", rule: "BLOCK", bet: 2 });
+    const mine = ((await pa.emit("room:sync")) as Ack & { room: RoomSnapshot }).room;
+    expect(mine).toMatchObject({ code: created.code, status: "WAITING", capacity: 4, isPrivate: false, mySeat: 0 });
+    expect(mine.players).toEqual([expect.objectContaining({ seat: 0, team: 0, isCreator: true })]);
+    expect(mine.expiresAt).toBeGreaterThan(mine.serverTime); // caduca en el futuro
+    expect(((await outsider.emit("room:sync")) as Ack & { room: unknown }).room).toBeNull(); // otro sigue sin sala
+
+    // al llenarse la sala y empezar, ya no hay caducidad; los equipos son pares/impares de asiento
+    const rest = [player(b), player(c), player(d)];
+    for (const p of rest) expect((await p.emit("room:join", { code: created.code })).ok).toBe(true);
+    const started = await pa.waitFor((s) => s.status === "ACTIVE");
+    expect(started.expiresAt).toBeNull();
+    expect(started.players.map((p) => p.team).sort()).toEqual([0, 0, 1, 1]);
+    for (const p of [pa, ...rest]) await p.emit("room:leave");
+  }, 60_000);
 });

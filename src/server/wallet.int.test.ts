@@ -11,8 +11,13 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { grantWelcomeBonus } from "@/lib/credits";
 import { cancelMatch, getConfigCached, lockStakes, resetConfigCache } from "./ledger";
-import { drainMail, setMailTransport } from "./mailer";
+import { setMailTransport } from "./mailer";
+import { drainNotify } from "./notify";
 import { ForbiddenError } from "./permissions";
+import { PAGE_SIZE, getTransactionsPage } from "./wallet-history";
+import { getAdminDepositsPage, getAdminWithdrawalsPage, getPendingCounts, listAllPlatformAccounts } from "./admin-queries";
+import { getAuditPage, getConfigForAdmin, getMetrics } from "./admin-control";
+import { getUserDetail, getUsersPage } from "./admin-users";
 import {
   WalletError, cancelWithdrawal, createDeposit, createWithdrawal, getWallet, manualAdjust, reviewDeposit,
   reviewWithdrawal, saveBankAccount, setAdminAccess, updateSystemConfig, upsertPlatformAccount,
@@ -44,7 +49,7 @@ describe.skipIf(!RUN)("Billetera (BD real)", () => {
     return u.id;
   }
   const bal = async (id: string) => prisma.user.findUniqueOrThrow({ where: { id }, select: { balance: true, bonusBalance: true } });
-  const settleMail = async () => { await new Promise((r) => setTimeout(r, 300)); await drainMail(); };
+  const settleMail = () => drainNotify(); // espera a que terminen bandeja + correo
   const deposit = (userId: string, amount: number, extra: Partial<Parameters<typeof createDeposit>[1]> = {}) =>
     createDeposit(userId, { amount, platformAccountId: platformId, file: png, ...extra });
   /** Usuario con saldo real aprobado vía recarga (cumple "requiere recarga previa"). */
@@ -63,7 +68,7 @@ describe.skipIf(!RUN)("Billetera (BD real)", () => {
     originalConfig = await prisma.systemConfig.findUniqueOrThrow({ where: { id: 1 } });
     await prisma.systemConfig.update({
       where: { id: 1 },
-      data: { minDeposit: 100, maxDeposit: 100000, maxPendingDeposits: 3, minWithdrawal: 100, maxWithdrawalPerRequest: 1000, maxWithdrawalPerDay: 1500, withdrawRequiresDeposit: true },
+      data: { welcomeBonus: 10, minDeposit: 100, maxDeposit: 100000, maxPendingDeposits: 3, minWithdrawal: 100, maxWithdrawalPerRequest: 1000, maxWithdrawalPerDay: 1500, withdrawRequiresDeposit: true },
     });
     resetConfigCache();
     const all = ["MANAGE_CREDITS", "REVIEW_DEPOSITS", "REVIEW_WITHDRAWALS", "MANAGE_CONFIG", "MANAGE_BANK_ACCOUNTS", "VIEW_METRICS", "MANAGE_ADMINS"];
@@ -117,6 +122,11 @@ describe.skipIf(!RUN)("Billetera (BD real)", () => {
       expect(to).toContain(sa);
       expect(to).toContain(da); // tiene REVIEW_DEPOSITS
       expect(to).not.toContain(wa); // no lo tiene
+      // Bandeja interna: el usuario y los admins con permiso reciben su aviso; el admin sin permiso, no.
+      const inbox = async (id: string) => (await prisma.notification.findMany({ where: { userId: id } })).map((n) => n.type);
+      expect(await inbox(u)).toEqual(["DEPOSIT_RECEIVED"]);
+      expect(await inbox(DA)).toContain("DEPOSIT_PENDING");
+      expect(await inbox(WA)).not.toContain("DEPOSIT_PENDING");
     }, 30_000);
 
     it("limita las recargas pendientes por usuario", async () => {
@@ -175,6 +185,250 @@ describe.skipIf(!RUN)("Billetera (BD real)", () => {
   });
 
   // ------------------------------------------------------------------- bono
+  // ---------------------------------------------------------------- historial paginado
+  describe("historial", () => {
+    it("pagina por cursor sin repetir ni saltar filas y solo devuelve las del usuario", async () => {
+      const u = await mk();
+      const other = await mk();
+      const total = PAGE_SIZE * 2 + 3;
+      const base = Date.now() - 1_000_000;
+      await prisma.transaction.createMany({
+        data: Array.from({ length: total }, (_, i) => ({
+          userId: u, type: "ADMIN_DEPOSIT" as const, amount: D(i + 1), balanceAfter: D(i + 1),
+          // Varias filas comparten la misma fecha a propósito: el desempate por id no debe perder ninguna.
+          createdAt: new Date(base + Math.floor(i / 4) * 1000), idempotencyKey: `${tag}-h-${u}-${i}`, note: "interna",
+        })),
+      });
+      await prisma.transaction.create({ data: { userId: other, type: "DEPOSIT", amount: D(5), balanceAfter: D(5), idempotencyKey: `${tag}-h-${other}` } });
+
+      const seen: string[] = [];
+      let cursor: string | undefined;
+      let pages = 0;
+      do {
+        const p = await getTransactionsPage(u, cursor);
+        expect(p.items.length).toBeLessThanOrEqual(PAGE_SIZE);
+        expect(p.items.every((t) => t.note === null)).toBe(true); // notas de ajustes del admin no se exponen
+        seen.push(...p.items.map((t) => t.id));
+        cursor = p.nextCursor ?? undefined;
+        pages++;
+      } while (cursor);
+      expect(pages).toBe(3);
+      expect(seen).toHaveLength(total);
+      expect(new Set(seen).size).toBe(total);
+    });
+
+    it("filtra por fecha: solo trae lo del período y sigue paginando", async () => {
+      const u = await mk();
+      const day = 86_400_000;
+      const mkTx = (i: number, ageMs: number) => ({
+        userId: u, type: "ADMIN_DEPOSIT" as const, amount: D(i + 1), balanceAfter: D(i + 1),
+        createdAt: new Date(Date.now() - ageMs), idempotencyKey: `${tag}-r-${u}-${i}`,
+      });
+      await prisma.transaction.createMany({
+        data: [mkTx(0, 60 * 1000), mkTx(1, 3 * day), mkTx(2, 10 * day), mkTx(3, 45 * day)],
+      });
+      const count = async (range?: "all" | "today" | "week" | "month") => (await getTransactionsPage(u, undefined, range)).items.length;
+      expect(await count()).toBe(4);
+      expect(await count("all")).toBe(4);
+      expect(await count("week")).toBe(2); // hace 1 minuto y hace 3 días
+      expect(await count("month")).toBe(3); // sin la de hace 45 días
+      expect(await count("today")).toBeLessThanOrEqual(1); // la de hace 1 minuto (0 si justo pasó la medianoche)
+    });
+  });
+
+  // ---------------------------------------------------------------- colas del panel de dinero
+  describe("panel admin: colas", () => {
+    /** Recorre todas las páginas (en la BD puede haber otras solicitudes pendientes, p. ej. de pruebas manuales). */
+    async function findIn<T extends { id: string }>(get: (cursor?: string) => Promise<{ items: T[]; nextCursor: string | null }>, id: string) {
+      let cursor: string | undefined;
+      do {
+        const p = await get(cursor);
+        const hit = p.items.find((x) => x.id === id);
+        if (hit) return hit;
+        cursor = p.nextCursor ?? undefined;
+      } while (cursor);
+      return undefined;
+    }
+
+    it("recargas: exige permiso, muestra usuario y cuenta, y al aprobar pasa de lista con su revisor", async () => {
+      const u = await mk();
+      const dep = await deposit(u, 300, { reference: "TRF-Q" });
+      await expect(getAdminDepositsPage(WA, "PENDING")).rejects.toBeInstanceOf(ForbiddenError); // solo atiende retiros
+      await expect(getAdminDepositsPage(u, "PENDING")).rejects.toBeInstanceOf(ForbiddenError); // usuario normal
+
+      const hit = await findIn((c) => getAdminDepositsPage(DA, "PENDING", c), dep.id);
+      expect(hit).toMatchObject({ status: "PENDING", amountDeclared: "300", reference: "TRF-Q", reviewer: null });
+      expect(hit!.user.email).toContain("@test.local");
+      expect(hit!.account).toMatchObject({ bank: "Banreservas", accountNumber: "9876543210" });
+
+      await reviewDeposit(DA, dep.id, { action: "approve", credits: 280 });
+      expect(await findIn((c) => getAdminDepositsPage(DA, "PENDING", c), dep.id)).toBeUndefined();
+      const done = await findIn((c) => getAdminDepositsPage(DA, "APPROVED", c), dep.id);
+      expect(done).toMatchObject({ status: "APPROVED", creditsApproved: "280" });
+      expect(done!.reviewer).toBeTruthy();
+    });
+
+    it("retiros: exige permiso, muestra los datos para pagar y el rechazo pasa de lista", async () => {
+      const u = await funded(400);
+      const w = await createWithdrawal(u, 150);
+      await expect(getAdminWithdrawalsPage(DA, "PENDING")).rejects.toBeInstanceOf(ForbiddenError); // solo atiende recargas
+      const hit = await findIn((c) => getAdminWithdrawalsPage(WA, "PENDING", c), w.id);
+      expect(hit).toMatchObject({ amount: "150", bank: "Banco Popular Dominicano", accountNumber: "123456789", holderDocument: "00112345678" });
+
+      await reviewWithdrawal(WA, w.id, { action: "reject", reason: "Datos incorrectos" });
+      const rej = await findIn((c) => getAdminWithdrawalsPage(WA, "REJECTED", c), w.id);
+      expect(rej).toMatchObject({ status: "REJECTED", rejectReason: "Datos incorrectos" });
+    });
+
+    it("búsqueda en las colas: por usuario y por referencia, sin mezclar con otros", async () => {
+      const u = await mk();
+      const name = (await prisma.user.findUniqueOrThrow({ where: { id: u }, select: { name: true } })).name!;
+      const dep = await deposit(u, 210, { reference: "BUSCAME-77" });
+
+      const byRef = await getAdminDepositsPage(DA, "PENDING", undefined, "buscame-77"); // sin distinguir mayúsculas
+      expect(byRef.items.map((d) => d.id)).toEqual([dep.id]);
+      const byName = await getAdminDepositsPage(DA, "PENDING", undefined, name);
+      expect(byName.items.some((d) => d.id === dep.id)).toBe(true);
+      expect((await getAdminDepositsPage(DA, "PENDING", undefined, "zzz-nadie")).items).toEqual([]);
+      await expect(getAdminDepositsPage(WA, "PENDING", undefined, name)).rejects.toBeInstanceOf(ForbiddenError); // el permiso sigue mandando
+
+      const w = await funded(400);
+      const wd = await createWithdrawal(w, 130);
+      const byAcc = await getAdminWithdrawalsPage(WA, "PENDING", undefined, "123456789"); // número de cuenta
+      expect(byAcc.items.some((x) => x.id === wd.id)).toBe(true);
+      const wName = (await prisma.user.findUniqueOrThrow({ where: { id: w }, select: { email: true } })).email;
+      expect((await getAdminWithdrawalsPage(WA, "PENDING", undefined, wName)).items.map((x) => x.id)).toEqual([wd.id]);
+    });
+
+    it("contadores y cuentas de la plataforma respetan el permiso de cada admin", async () => {
+      const cd = await getPendingCounts(DA);
+      expect(cd.deposits).toBeGreaterThanOrEqual(0);
+      expect(cd.withdrawals).toBeNull();
+      const cw = await getPendingCounts(WA);
+      expect(cw.deposits).toBeNull();
+      expect(cw.withdrawals).not.toBeNull();
+      await expect(getPendingCounts(await mk())).rejects.toBeInstanceOf(ForbiddenError);
+
+      expect((await listAllPlatformAccounts(SA)).some((a) => a.id === platformId)).toBe(true);
+      await expect(listAllPlatformAccounts(DA)).rejects.toBeInstanceOf(ForbiddenError);
+    });
+  });
+
+  // ---------------------------------------------------------------- panel de control (config, métricas, auditoría)
+  describe("panel admin: control", () => {
+    it("configuración: solo con MANAGE_CONFIG y se ve el valor recién guardado", async () => {
+      await expect(getConfigForAdmin(DA)).rejects.toBeInstanceOf(ForbiddenError);
+      await expect(getConfigForAdmin(await mk())).rejects.toBeInstanceOf(ForbiddenError);
+      await updateSystemConfig(SA, { maxPendingDeposits: 4 });
+      const c = await getConfigForAdmin(SA);
+      expect(c.maxPendingDeposits).toBe("4");
+      expect(typeof c.withdrawRequiresDeposit).toBe("boolean");
+      await updateSystemConfig(SA, { maxPendingDeposits: 3 });
+    });
+
+    it("métricas: exigen VIEW_METRICS y reflejan una recarga aprobada y un retiro pagado", async () => {
+      await expect(getMetrics(DA)).rejects.toBeInstanceOf(ForbiddenError);
+      const before = await getMetrics(SA);
+      const u = await funded(300); // recarga de 300 aprobada
+      const w = await createWithdrawal(u, 120);
+      await reviewWithdrawal(SA, w.id, { action: "pay", reference: "BANK-1" });
+      const after = await getMetrics(SA);
+      expect(D(after.deposits.approvedTotal).minus(before.deposits.approvedTotal).toString()).toBe("300");
+      expect(D(after.withdrawals.paidTotal).minus(before.withdrawals.paidTotal).toString()).toBe("120");
+      expect(after.users.total).toBeGreaterThan(before.users.total);
+      expect(D(after.house.total).toString()).toBe(D(after.house.pveProfit).plus(after.house.pvpFees).toString());
+    }, 30_000);
+
+    it("auditoría: exige MANAGE_ADMINS y lista lo último con quién lo hizo y el antes/después", async () => {
+      await expect(getAuditPage(DA)).rejects.toBeInstanceOf(ForbiddenError);
+      await updateSystemConfig(SA, { pvpMinBet: 2 });
+      const page = await getAuditPage(SA);
+      expect(page.items.length).toBeLessThanOrEqual(PAGE_SIZE);
+      const hit = page.items.find((a) => a.action === "CONFIG_UPDATED" && a.details.some((d) => d.startsWith("pvpMinBet:")));
+      expect(hit).toBeTruthy();
+      expect(hit!.actor).toBeTruthy();
+      expect(hit!.details.join(" ")).toContain("→ 2");
+      await prisma.systemConfig.update({ where: { id: 1 }, data: { pvpMinBet: originalConfig.pvpMinBet } });
+      resetConfigCache();
+    });
+
+    it("auditoría: filtra por tipo, fecha y búsqueda (por quien actuó y por el afectado) y pagina", async () => {
+      const u = await mk(); // nombre "U<n>": único dentro de esta ejecución
+      const name = (await prisma.user.findUniqueOrThrow({ where: { id: u }, select: { name: true } })).name!;
+      await manualAdjust(SA, u, "DEPOSIT", 50, "Cortesía de prueba");
+
+      // tipo: solo créditos manuales, y ninguno de otro tipo
+      const credits = await getAuditPage(SA, undefined, { type: "credits" });
+      expect(credits.items.length).toBeGreaterThan(0);
+      expect(credits.items.every((a) => a.action === "ADMIN_DEPOSIT" || a.action === "ADMIN_WITHDRAW")).toBe(true);
+
+      // búsqueda por el afectado: aparece el ajuste y se muestra su nombre
+      const byTarget = await getAuditPage(SA, undefined, { q: name, type: "credits" });
+      const hit = byTarget.items.find((a) => a.entityId === u);
+      expect(hit).toBeTruthy();
+      expect(hit!.target).toBe(name);
+
+      // búsqueda por quien actuó: el admin SA tiene acciones
+      const actorName = (await prisma.user.findUniqueOrThrow({ where: { id: SA }, select: { name: true } })).name!;
+      const byActor = await getAuditPage(SA, undefined, { q: `${actorName}`, range: "today" });
+      expect(byActor.items.some((a) => a.id === hit!.id)).toBe(true);
+
+      // sin coincidencias → vacío
+      expect((await getAuditPage(SA, undefined, { q: "zzz-nadie-se-llama-asi" })).items).toEqual([]);
+
+      // paginación con filtro: la segunda página no repite filas de la primera
+      const p1 = await getAuditPage(SA, undefined, { range: "today" });
+      if (p1.nextCursor) {
+        const p2 = await getAuditPage(SA, p1.nextCursor, { range: "today" });
+        const seen = new Set(p1.items.map((a) => a.id));
+        expect(p2.items.every((a) => !seen.has(a.id))).toBe(true);
+      }
+    }, 30_000);
+  });
+
+  // ---------------------------------------------------------------- usuarios (lista y ficha)
+  describe("panel admin: usuarios", () => {
+    it("lista: exige MANAGE_ADMINS o MANAGE_CREDITS; busca por correo y filtra por tipo", async () => {
+      const CA = await mk({ role: "ADMIN", permissions: ["MANAGE_CREDITS"] });
+      const target = await mk({ balance: 25 });
+      const email = (await prisma.user.findUniqueOrThrow({ where: { id: target }, select: { email: true } })).email;
+
+      await expect(getUsersPage(DA)).rejects.toBeInstanceOf(ForbiddenError); // solo atiende recargas
+      await expect(getUsersPage(target)).rejects.toBeInstanceOf(ForbiddenError); // usuario normal
+      const byMail = await getUsersPage(CA, { q: email.toUpperCase() }); // sin distinguir mayúsculas
+      expect(byMail.items.map((u) => u.id)).toEqual([target]);
+      expect(byMail.items[0]).toMatchObject({ role: "USER", balance: "25" });
+      expect((await getUsersPage(CA, { q: email, role: "admins" })).items).toEqual([]); // no es admin
+      expect((await getUsersPage(SA, { q: email, role: "users" })).items).toHaveLength(1);
+      const admins = await getUsersPage(SA, { role: "admins" });
+      expect(admins.items.every((u) => u.role === "ADMIN")).toBe(true);
+    });
+
+    it("ficha: cada bloque depende del permiso de quien mira; no hay datos bancarios", async () => {
+      const CA = await mk({ role: "ADMIN", permissions: ["MANAGE_CREDITS"] });
+      const target = await funded(300); // tiene cuenta bancaria guardada y una recarga aprobada
+
+      await expect(getUserDetail(DA, target)).rejects.toBeInstanceOf(ForbiddenError);
+      expect(await getUserDetail(SA, "no-existe")).toBeNull();
+
+      const asCredits = (await getUserDetail(CA, target))!;
+      expect(asCredits.can).toEqual({ adjust: true, access: false, isSelf: false });
+      expect(asCredits.permissions).toBeNull(); // no gestiona accesos: no ve permisos
+      expect([asCredits.balance, asCredits.withdrawable]).toEqual(["300", "300"]);
+      expect(asCredits.recent.length).toBeGreaterThan(0);
+      expect(JSON.stringify(asCredits)).not.toContain("123456789"); // número de cuenta del usuario
+
+      const asBoss = (await getUserDetail(SA, target))!;
+      expect(asBoss.can).toEqual({ adjust: true, access: true, isSelf: false });
+      expect(asBoss.permissions).toEqual([]);
+      expect((await getUserDetail(SA, SA))!.can.isSelf).toBe(true);
+    });
+
+    it("accesos: un usuario inexistente da un mensaje claro", async () => {
+      await expect(setAdminAccess(SA, "no-existe", { role: "ADMIN", permissions: [] })).rejects.toThrow("no encontrado");
+    });
+  });
+
   describe("bono de bienvenida", () => {
     it("va al saldo de bono: se juega pero no se retira", async () => {
       const u = await mk();

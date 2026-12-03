@@ -1,14 +1,16 @@
 /**
  * Servidor Socket.io: autenticación por token firmado, validación con Zod y ack en cada evento.
  *
- * Cliente → servidor:   room:create · room:join (team?) · room:move (creador) · room:leave · game:action
- * Servidor → cliente:   room:state (todo el estado visible) · room:closed · error:msg
+ * Cliente → servidor:   room:create · room:join (team?) · room:move (creador) · room:leave · room:sync · game:action · lobby:watch/unwatch
+ * Servidor → cliente:   room:state (todo el estado visible) · room:closed · error:msg · notification:new · lobby:rooms
  */
+import { reportError } from "./error-report";
 import type { Server as HttpServer } from "node:http";
 import { Server, type Socket } from "socket.io";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
-import { GameError, RoomManager } from "./rooms";
+import { GameError, LOBBY_ROOM, RoomManager } from "./rooms";
+import { setIo, userRoom } from "./realtime";
 import { verifySocketToken } from "./socket-token";
 
 const bonus = z.number().int().min(0).max(100);
@@ -17,6 +19,7 @@ const createSchema = z.object({
   mode: z.enum(["PVE", "PVP"]),
   format: z.enum(["ONE_V_ONE", "TWO_V_TWO"]).default("ONE_V_ONE"),
   rule: z.enum(["DRAW", "BLOCK"]),
+  private: z.boolean().default(false),
   target: z.enum(["ONE_HAND", "BEST_OF_3", "POINTS_100", "POINTS_200"]).default("ONE_HAND"),
   bet: z.number().positive().max(1_000_000),
   bonuses: z
@@ -40,6 +43,7 @@ type Ack = (res: { ok: true; [k: string]: unknown } | { ok: false; error: string
 export function attachSocketServer(httpServer: HttpServer) {
   const io = new Server(httpServer, { serveClient: false });
   const manager = new RoomManager(io);
+  setIo(io);
 
   io.use(async (socket, next) => {
     const userId = verifySocketToken(socket.handshake.auth?.token);
@@ -56,16 +60,17 @@ export function attachSocketServer(httpServer: HttpServer) {
       ack?.({ ok: true, ...data });
     } catch (e) {
       if (e instanceof GameError) ack?.({ ok: false, error: e.message });
-      else if (e instanceof z.ZodError) ack?.({ ok: false, error: "Datos inválidos" });
+      else if (e instanceof z.ZodError) ack?.({ ok: false, error: "Revisa los datos e intenta de nuevo" });
       else {
-        console.error("[socket]", e);
-        ack?.({ ok: false, error: "Error interno" });
+        const ref = await reportError("socket", e);
+        ack?.({ ok: false, error: `Algo salió mal de nuestro lado (código ${ref}). Intenta de nuevo` });
       }
     }
   }
 
   io.on("connection", (socket: Socket) => {
     const user = socket.data.user as { id: string; name: string };
+    void socket.join(userRoom(user.id)); // para avisos personales (notification:new)
     manager.attachSocket(user.id, socket.id); // reconexión automática a su sala
 
     socket.on("room:create", (payload: unknown, ack?: Ack) =>
@@ -83,6 +88,17 @@ export function attachSocketServer(httpServer: HttpServer) {
         return manager.moveSeat(user.id, p.seat, p.team);
       }),
     );
+    // Lobby: quien lo mira se suscribe y recibe la lista ahora y cada vez que cambia.
+    socket.on("lobby:watch", (_p: unknown, ack?: Ack) => {
+      void socket.join(LOBBY_ROOM);
+      ack?.({ ok: true, rooms: manager.listOpenRooms() });
+    });
+    socket.on("lobby:unwatch", (_p: unknown, ack?: Ack) => {
+      void socket.leave(LOBBY_ROOM);
+      ack?.({ ok: true });
+    });
+    // Estado actual de mi sala (al abrir la app o cambiar de pantalla).
+    socket.on("room:sync", (_p: unknown, ack?: Ack) => ack?.({ ok: true, room: manager.mySnapshot(user.id) }));
     socket.on("room:leave", (_payload: unknown, ack?: Ack) => guarded(ack, () => manager.leaveRoom(user.id)));
     socket.on("game:action", (payload: unknown, ack?: Ack) =>
       guarded(ack, () => manager.handleAction(user.id, actionSchema.parse(payload))),

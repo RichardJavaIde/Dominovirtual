@@ -49,6 +49,22 @@ export const setTiming = (t: Partial<typeof timing>) => Object.assign(timing, t)
 /** Error con mensaje seguro para mostrar al jugador. */
 export class GameError extends Error {}
 
+/** Sala de Socket.io a la que se suscribe quien mira el lobby. */
+export const LOBBY_ROOM = "lobby";
+
+/** Una sala pública en espera, tal como se muestra en el lobby. */
+export interface OpenRoom {
+  code: string;
+  format: string;
+  rule: string;
+  target: string;
+  bet: string;
+  creator: string;
+  taken: number;
+  capacity: number;
+  createdAt: number;
+}
+
 export interface CreateRoomInput {
   mode: "PVE" | "PVP";
   format: "ONE_V_ONE" | "TWO_V_TWO";
@@ -56,6 +72,8 @@ export interface CreateRoomInput {
   target: "ONE_HAND" | "BEST_OF_3" | "POINTS_100" | "POINTS_200";
   bet: number;
   bonuses: { openingDoubleSix: number; pasoCorrido: number; capicua: number };
+  /** Sala privada: no sale en el lobby, solo entra quien tenga el código (solo PvP). */
+  private?: boolean;
 }
 
 interface SeatState {
@@ -80,6 +98,12 @@ interface Room {
   pot: Decimal;
   capacity: number;
   creatorId: string;
+  isPrivate: boolean;
+  createdAt: number;
+  /** Hora (ms) en que caduca la sala si no se llena; null si ya no aplica. */
+  expiresAt: number | null;
+  /** Hora (ms) en que arranca la siguiente mano, mientras se espera entre manos. */
+  nextHandAt: number | null;
   seats: (SeatState | null)[];
   status: "WAITING" | "ACTIVE" | "FINISHED";
   match: MatchState | null;
@@ -112,8 +136,13 @@ export interface RoomSnapshot {
   pot: string;
   status: Room["status"];
   capacity: number;
+  isPrivate: boolean;
+  /** Cuándo caduca la sala en espera (ms, reloj del servidor); null si no aplica. */
+  expiresAt: number | null;
+  /** Cuándo arranca la siguiente mano (ms, reloj del servidor); null si no se está esperando. */
+  nextHandAt: number | null;
   mySeat: number;
-  players: { seat: number; name: string; isHouse: boolean; isCreator: boolean; connected: boolean; disconnectDeadline: number | null }[];
+  players: { seat: number; team: number; name: string; isHouse: boolean; isCreator: boolean; connected: boolean; disconnectDeadline: number | null }[];
   /** Hora (ms, reloj del servidor) en que vence el turno actual; null si no aplica. */
   turnDeadline: number | null;
   view: PublicView | null;
@@ -135,6 +164,7 @@ function publicResult(s: SettleSummary): PublicResult {
 export class RoomManager {
   private byCode = new Map<string, Room>();
   private byUser = new Map<string, string>();
+  private lobbyTimer: NodeJS.Timeout | null = null;
 
   constructor(private io: Server) {}
 
@@ -166,11 +196,15 @@ export class RoomManager {
       pot: room.pot.toString(),
       status: room.status,
       capacity: room.capacity,
+      isPrivate: room.isPrivate,
+      expiresAt: room.status === "WAITING" ? room.expiresAt : null,
+      nextHandAt: room.nextHandAt,
       mySeat: seat.seat,
       players: room.seats
         .filter((s): s is SeatState => !!s)
         .map((s) => ({
           seat: s.seat,
+          team: teamOf(s.seat),
           name: s.name,
           isHouse: s.isHouse,
           isCreator: s.userId === room.creatorId,
@@ -184,11 +218,49 @@ export class RoomManager {
     };
   }
 
+  /** La sala actual del usuario tal como él la ve (o null si no está en ninguna): sirve para recuperar el estado al abrir una pantalla. */
+  mySnapshot(userId: string): RoomSnapshot | null {
+    const room = this.roomOf(userId);
+    const seat = room && this.seatOf(room, userId);
+    return room && seat ? this.snapshot(room, seat) : null;
+  }
+
   private broadcast(room: Room) {
     for (const s of room.seats) {
       if (!s?.userId) continue;
       for (const sid of s.sockets) this.io.to(sid).emit("room:state", this.snapshot(room, s));
     }
+    if (room.status === "WAITING") this.lobbyChanged();
+  }
+
+  // ----------------------------------------------------------------- lobby
+
+  /** Salas PvP públicas que esperan jugadores, las más nuevas primero. */
+  listOpenRooms(): OpenRoom[] {
+    return [...this.byCode.values()]
+      .filter((r) => r.mode === "PVP" && r.status === "WAITING" && !r.isPrivate)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map((r) => ({
+        code: r.code,
+        format: r.format,
+        rule: r.config.rule,
+        target: r.config.target,
+        bet: r.bet.toString(),
+        creator: r.seats.find((s) => s?.userId === r.creatorId)?.name ?? "—",
+        taken: r.seats.filter((s) => s !== null).length,
+        capacity: r.capacity,
+        createdAt: r.createdAt,
+      }));
+  }
+
+  /** Avisa a quien mira el lobby. Se agrupan los cambios muy seguidos en un solo aviso. */
+  private lobbyChanged() {
+    if (this.lobbyTimer) return;
+    this.lobbyTimer = setTimeout(() => {
+      this.lobbyTimer = null;
+      this.io.to(LOBBY_ROOM).emit("lobby:rooms", this.listOpenRooms());
+    }, 100);
+    this.lobbyTimer.unref();
   }
 
   private clearTimers(room: Room) {
@@ -197,6 +269,7 @@ export class RoomManager {
     if (room.turnTimer) clearTimeout(room.turnTimer);
     room.autoTimer = room.ttlTimer = room.turnTimer = null;
     room.turnDeadline = null;
+    room.nextHandAt = null;
     for (const s of room.seats) {
       if (s?.timer) clearTimeout(s.timer);
       if (s) {
@@ -234,9 +307,9 @@ export class RoomManager {
     const dbUser = await prisma.user.findUniqueOrThrow({ where: { id: user.id }, select: { balance: true } });
     if (dbUser.balance.lt(bet)) throw new GameError("Saldo insuficiente");
 
-    // PvE: siempre 1 vs 1, una mano (Flash) y sin bonos.
+    // PvE: siempre 1 vs 1 y sin bonos; la meta sí se elige.
     const format = pve ? "ONE_V_ONE" : input.format;
-    const target = pve ? "ONE_HAND" : input.target;
+    const target = input.target; // también contra La Casa se puede elegir la meta (mejor de 3, 100 o 200 puntos)
     const bonuses = pve ? { openingDoubleSix: 0, pasoCorrido: 0, capicua: 0 } : input.bonuses;
     const numPlayers = format === "TWO_V_TWO" ? 4 : 2;
     const code = await this.newCode();
@@ -270,6 +343,10 @@ export class RoomManager {
       pot: new D(0),
       capacity: pve ? 2 : numPlayers,
       creatorId: user.id,
+      isPrivate: !pve && !!input.private,
+      createdAt: Date.now(),
+      expiresAt: null,
+      nextHandAt: null,
       seats: Array.from({ length: numPlayers }, () => null),
       status: "WAITING",
       match: null,
@@ -290,6 +367,7 @@ export class RoomManager {
     if (pve) await this.run(room, () => this.startMatch(room));
     else {
       room.ttlTimer = setTimeout(() => void this.expireWaiting(room), timing.waitingTtlMs);
+      room.expiresAt = Date.now() + timing.waitingTtlMs;
       this.broadcast(room);
     }
     return { code };
@@ -355,8 +433,10 @@ export class RoomManager {
 
     if (room.ttlTimer) clearTimeout(room.ttlTimer);
     room.ttlTimer = null;
+    room.expiresAt = null;
     room.pot = pot;
     room.status = "ACTIVE";
+    this.lobbyChanged(); // ya no admite más jugadores: sale de la lista
     if (room.mode === "PVE") room.houseMode = await this.pickHouseMode();
     room.match = createMatch(room.config);
     room.rev++;
@@ -414,6 +494,7 @@ export class RoomManager {
     if (m.status === "between_hands") {
       this.clearAuto(room);
       const rev = room.rev;
+      room.nextHandAt = Date.now() + timing.nextHandDelayMs;
       room.autoTimer = setTimeout(
         () =>
           void this.run(room, async () => {
@@ -435,6 +516,7 @@ export class RoomManager {
     if (room.turnTimer) clearTimeout(room.turnTimer);
     room.autoTimer = room.turnTimer = null;
     room.turnDeadline = null;
+    room.nextHandAt = null;
   }
 
   /** Programa la jugada del bot, el pase automático o el temporizador de turno del humano. */
@@ -533,6 +615,7 @@ export class RoomManager {
       this.byUser.delete(s.userId);
     }
     this.byCode.delete(room.code);
+    this.lobbyChanged();
   }
 
   private async expireWaiting(room: Room) {
@@ -637,6 +720,8 @@ export class RoomManager {
 
   /** Para tests y apagado ordenado. */
   shutdown() {
+    if (this.lobbyTimer) clearTimeout(this.lobbyTimer);
+    this.lobbyTimer = null;
     for (const room of this.byCode.values()) this.clearTimers(room);
     this.byCode.clear();
     this.byUser.clear();

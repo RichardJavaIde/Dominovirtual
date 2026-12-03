@@ -23,12 +23,14 @@ async function main() {
   const refunded = await recoverInterruptedMatches();
   if (refunded) console.log(`> ${refunded} partida(s) interrumpida(s) reembolsada(s)`);
 
-  const { manager } = attachSocketServer(httpServer);
+  const { io, manager } = attachSocketServer(httpServer);
   httpServer.listen(port, () => console.log(`> Listo en http://localhost:${port} (${dev ? "dev" : "producción"})`));
 
   const stop = () => {
     manager.shutdown();
-    httpServer.close(() => process.exit(0));
+    // io.close() desconecta a todos los clientes (los websockets mantienen vivo el servidor) y cierra el HTTP.
+    void io.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref(); // por si algo se queda colgado
   };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);

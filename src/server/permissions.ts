@@ -39,3 +39,11 @@ export async function adminEmailsWith(p: PermissionKey): Promise<string[]> {
   });
   return admins.map((a) => a.email);
 }
+
+/** Para pantallas que sirven a varios permisos: basta con tener uno. Devuelve cuáles tiene. */
+export async function requireAnyPermission(userId: string, ps: readonly PermissionKey[]): Promise<PermissionKey[]> {
+  const u = await prisma.user.findUnique({ where: { id: userId }, select: { role: true, permissions: true } });
+  const has = u ? ps.filter((p) => hasPermission(u, p)) : [];
+  if (has.length === 0) throw new ForbiddenError();
+  return has;
+}

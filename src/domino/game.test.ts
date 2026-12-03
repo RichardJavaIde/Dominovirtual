@@ -128,3 +128,16 @@ describe("pozo y pases", () => {
     expect(() => applyAction(h, { type: "pass", seat: 0 })).toThrow("jugada");
   });
 });
+
+describe("anchor / leftPlays: posición de la ficha central", () => {
+  it("cuenta las fichas puestas por la izquierda y el centro queda en board[leftPlays]", () => {
+    let s = makeHand({ hands: [[[3, 3], [3, 1], [3, 5]], [[3, 2], [1, 4], [5, 6]]] });
+    s = applyAction(s, { type: "play", seat: 0, tile: [3, 3] });
+    expect(s.leftPlays).toBe(0);
+    s = applyAction(s, { type: "play", seat: 1, tile: [3, 2], side: "left" }); // se pone a la izquierda
+    expect(s.leftPlays).toBe(1);
+    s = applyAction(s, { type: "play", seat: 0, tile: [3, 1], side: "right" }); // a la derecha: no cambia
+    expect(s.leftPlays).toBe(1);
+    expect(s.board.map((p) => tileKey(p.tile))[s.leftPlays]).toBe("3-3"); // la primera ficha jugada
+  });
+});
