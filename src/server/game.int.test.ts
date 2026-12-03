@@ -1,0 +1,364 @@
+/**
+ * Integración E2E: servidor Socket.io real + clientes reales + base de datos real.
+ * Se ejecuta solo con:  npm run test:int   (crea usuarios temporales y los borra al terminar)
+ */
+import "dotenv/config";
+import { createServer, type Server as HttpServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { io as connectClient, type Socket } from "socket.io-client";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { Prisma } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
+import { attachSocketServer } from "./socket";
+import { resetConfigCache } from "./ledger";
+import { setTiming, type RoomManager, type RoomSnapshot } from "./rooms";
+import { signSocketToken } from "./socket-token";
+
+const D = (x: string | number) => new Prisma.Decimal(x);
+const RUN = !!process.env.RUN_DB_TESTS;
+
+type Ack = { ok: boolean; error?: string; code?: string };
+
+class TestPlayer {
+  state: RoomSnapshot | null = null;
+  socket: Socket;
+  closed: string | null = null;
+  private waiters: (() => void)[] = [];
+
+  constructor(public userId: string, port: number, public autoplay = true) {
+    this.socket = connectClient(`http://localhost:${port}`, {
+      auth: { token: signSocketToken(userId) },
+      transports: ["websocket"],
+      forceNew: true,
+    });
+    this.socket.on("room:state", (st: RoomSnapshot) => {
+      this.state = st;
+      this.waiters.forEach((w) => w());
+      if (this.autoplay) this.act(st);
+    });
+    this.socket.on("room:closed", (p: { reason: string }) => (this.closed = p.reason));
+  }
+
+  private act(st: RoomSnapshot) {
+    const v = st.view;
+    if (!v || !v.isMyTurn || v.handStatus !== "playing" || st.status !== "ACTIVE") return;
+    if (v.canDraw) this.socket.emit("game:action", { type: "draw" });
+    else if (v.moves.length) {
+      const m = v.moves[0];
+      this.socket.emit("game:action", { type: "play", tile: m.tile, side: m.side });
+    }
+  }
+
+  emit(event: string, payload?: unknown): Promise<Ack> {
+    return new Promise((resolve) => this.socket.emit(event, payload, resolve));
+  }
+
+  waitFor(pred: (s: RoomSnapshot) => boolean, ms = 40_000): Promise<RoomSnapshot> {
+    return new Promise((resolve, reject) => {
+      const check = () => {
+        if (this.state && pred(this.state)) {
+          this.waiters = this.waiters.filter((w) => w !== check);
+          clearTimeout(t);
+          resolve(this.state);
+        }
+      };
+      const t = setTimeout(() => reject(new Error("timeout esperando estado")), ms);
+      this.waiters.push(check);
+      check();
+    });
+  }
+
+  waitFinished = (ms = 40_000) => this.waitFor((s) => s.status === "FINISHED", ms);
+}
+
+describe.skipIf(!RUN)("E2E sockets + créditos (BD real)", () => {
+  let httpServer: HttpServer;
+  let manager: RoomManager;
+  let ioServer: ReturnType<typeof attachSocketServer>["io"];
+  let port: number;
+  const userIds: string[] = [];
+  const players: TestPlayer[] = [];
+  let originalConfig: Awaited<ReturnType<typeof prisma.systemConfig.findUniqueOrThrow>>;
+
+  const tag = `e2e-${Date.now()}`;
+  async function makeUser(balance = 20) {
+    const u = await prisma.user.create({ data: { email: `${tag}-${userIds.length}@test.local`, name: `Tester${userIds.length}`, balance } });
+    userIds.push(u.id);
+    return u.id;
+  }
+  const player = (userId: string, autoplay = true) => {
+    const p = new TestPlayer(userId, port, autoplay);
+    players.push(p);
+    return p;
+  };
+  const balance = async (id: string) => (await prisma.user.findUniqueOrThrow({ where: { id } })).balance;
+
+  beforeAll(async () => {
+    setTiming({ botDelayMs: 3, passDelayMs: 3, nextHandDelayMs: 3, settleRetryMs: 50 });
+    originalConfig = await prisma.systemConfig.findUniqueOrThrow({ where: { id: 1 } });
+    // Valores conocidos para los cálculos del test
+    await prisma.systemConfig.update({
+      where: { id: 1 },
+      data: { pvpFeePercent: 2, houseMinBet: 1, houseMaxBet: 10, disconnectTimeoutSec: 1, houseRtpPercent: 40, turnTimeoutSec: 0, pvpMinBet: 2 },
+    });
+    resetConfigCache();
+    httpServer = createServer();
+    const s = attachSocketServer(httpServer);
+    manager = s.manager;
+    ioServer = s.io;
+    await new Promise<void>((r) => httpServer.listen(0, r));
+    port = (httpServer.address() as AddressInfo).port;
+  }, 30_000);
+
+  afterAll(async () => {
+    players.forEach((p) => p.socket.close());
+    manager?.shutdown();
+    ioServer?.close();
+    await new Promise((r) => httpServer?.close(r));
+    if (userIds.length) {
+      await prisma.transaction.deleteMany({ where: { userId: { in: userIds } } });
+      await prisma.match.deleteMany({ where: { createdById: { in: userIds } } });
+      await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+    }
+    if (originalConfig) {
+      const { id, updatedAt, ...rest } = originalConfig;
+      void updatedAt;
+      await prisma.systemConfig.update({ where: { id }, data: rest });
+    }
+    await prisma.$disconnect();
+  }, 30_000);
+
+  it("rechaza conexiones sin token válido", async () => {
+    const bad = connectClient(`http://localhost:${port}`, { auth: { token: "falso.token" }, transports: ["websocket"], forceNew: true });
+    const err = await new Promise<Error>((r) => bad.on("connect_error", r));
+    expect(err.message).toBe("No autenticado");
+    bad.close();
+  });
+
+  it("PvE: valida límites y saldo, y liquida una partida completa", async () => {
+    const uid = await makeUser(20);
+    const p = player(uid);
+    expect((await p.emit("room:create", { mode: "PVE", rule: "DRAW", bet: 50 })).ok).toBe(false); // sobre el máximo
+    expect((await p.emit("room:create", { mode: "PVE", rule: "DRAW", bet: 0.5 })).ok).toBe(false); // bajo el mínimo
+    expect((await p.emit("room:create", { mode: "PVE", rule: "DRAW", bet: -3 })).ok).toBe(false); // inválido
+
+    const res = await p.emit("room:create", { mode: "PVE", rule: "DRAW", bet: 2 });
+    expect(res.ok).toBe(true);
+    const final = await p.waitFinished();
+    expect(final.view!.numPlayers).toBe(2);
+    expect(final.view!.boneyardCount).toBeGreaterThanOrEqual(0);
+
+    const txs = await prisma.transaction.findMany({ where: { userId: uid }, orderBy: { createdAt: "asc" } });
+    expect(txs[0].type).toBe("BET_LOCK");
+    expect(txs[0].amount.toString()).toBe("-2");
+    const bal = await balance(uid);
+    const r = final.result!;
+    if (r.kind === "DRAW") expect(bal.toString()).toBe("20");
+    else if (r.winnerTeam === 0) expect(bal.toString()).toBe("22"); // 20 - 2 + 4
+    else expect(bal.toString()).toBe("18");
+    // el último balanceAfter coincide con el saldo real
+    expect(txs[txs.length - 1].balanceAfter.equals(bal)).toBe(true);
+    const match = await prisma.match.findUniqueOrThrow({ where: { code: final.code } });
+    expect(match.status).toBe("FINISHED");
+    expect(match.feeAmount.toString()).toBe("0"); // sin comisión en PvE
+    // el usuario puede crear otra sala: quedó libre
+    expect((await p.emit("room:create", { mode: "PVE", rule: "BLOCK", bet: 1 })).ok).toBe(true);
+    await p.waitFinished();
+  }, 60_000);
+
+  it("PvP 1v1: bloquea, paga el pozo con 2% de comisión o devuelve en empate", async () => {
+    const [a, b] = [await makeUser(20), await makeUser(20)];
+    const pa = player(a);
+    const pb = player(b);
+    expect((await pb.emit("room:join", { code: "DOM-0000" })).ok).toBe(false);
+
+    const created = await pa.emit("room:create", { mode: "PVP", rule: "BLOCK", bet: 5, target: "ONE_HAND" });
+    expect(created.ok).toBe(true);
+    expect(created.code).toMatch(/^DOM-\d{4}$/);
+    expect((await pa.emit("room:create", { mode: "PVP", rule: "BLOCK", bet: 5 })).ok).toBe(false); // ya está en una sala
+    expect((await pb.emit("room:join", { code: created.code })).ok).toBe(true);
+
+    const fa = await pa.waitFinished();
+    await pb.waitFinished();
+    const [balA, balB] = [await balance(a), await balance(b)];
+    const r = fa.result!;
+    const fees = await prisma.transaction.findMany({ where: { type: "HOUSE_FEE", userId: { in: [a, b] } } });
+
+    if (r.kind === "DRAW") {
+      expect([balA.toString(), balB.toString()]).toEqual(["20", "20"]);
+      expect(fees).toHaveLength(0);
+      expect(await prisma.transaction.count({ where: { type: "BET_REFUND", userId: { in: [a, b] } } })).toBe(2);
+    } else {
+      const [win, lose] = r.winnerTeam === 0 ? [balA, balB] : [balB, balA];
+      expect(win.toString()).toBe("24.8"); // 20 - 5 + 10 - 0.20
+      expect(lose.toString()).toBe("15");
+      expect(fees.reduce((s, t) => s.plus(t.amount), D(0)).toString()).toBe("-0.2");
+      expect(r.fee).toBe("0.2");
+    }
+    // conservación: lo que sale de los jugadores = comisión
+    const total = balA.plus(balB);
+    expect(D(40).minus(total).toString()).toBe(r.kind === "DRAW" ? "0" : "0.2");
+  }, 60_000);
+
+  it("PvP 2v2: cuatro jugadores, el pozo se reparte entre los dos ganadores", async () => {
+    const ids = [await makeUser(20), await makeUser(20), await makeUser(20), await makeUser(20)];
+    const ps = ids.map((id) => player(id));
+    const created = await ps[0].emit("room:create", { mode: "PVP", format: "TWO_V_TWO", rule: "BLOCK", bet: 2, target: "ONE_HAND" });
+    expect(created.ok).toBe(true);
+    for (const p of ps.slice(1)) expect((await p.emit("room:join", { code: created.code })).ok).toBe(true);
+    const final = await ps[0].waitFinished();
+    expect(final.view!.numPlayers).toBe(4);
+    const bals = await Promise.all(ids.map(balance));
+    const r = final.result!;
+    const total = bals.reduce((s, x) => s.plus(x), D(0));
+    if (r.kind === "DRAW") expect(total.toString()).toBe("80");
+    else {
+      expect(r.fee).toBe("0.16"); // 2% de 8
+      expect(total.toString()).toBe("79.84");
+      // seats 0/2 = equipo 0 ; 1/3 = equipo 1
+      const winners = [0, 1, 2, 3].filter((s) => s % 2 === r.winnerTeam);
+      winners.forEach((s) => expect(bals[s].toString()).toBe("21.92")); // 20 - 2 + 4 - 0.08
+      [0, 1, 2, 3].filter((s) => !winners.includes(s)).forEach((s) => expect(bals[s].toString()).toBe("18"));
+    }
+  }, 60_000);
+
+  it("desconexión: si no vuelve en el tiempo configurado pierde y el rival cobra", async () => {
+    const [a, b] = [await makeUser(20), await makeUser(20)];
+    const pa = player(a, false);
+    const pb = player(b, false);
+    const created = await pa.emit("room:create", { mode: "PVP", rule: "BLOCK", bet: 5 });
+    await pb.emit("room:join", { code: created.code });
+    await pa.waitFor((s) => s.status === "ACTIVE");
+
+    pb.socket.close(); // B se cae
+    const st = await pa.waitFor((s) => s.players.some((p) => p.seat === 1 && p.disconnectDeadline !== null), 5000);
+    expect(st.players.find((p) => p.seat === 1)!.connected).toBe(false);
+
+    const fin = await pa.waitFinished(); // disconnectTimeoutSec = 1
+    expect(fin.result!.reason).toBe("FORFEIT");
+    expect(fin.result!.winnerTeam).toBe(0);
+    expect((await balance(a)).toString()).toBe("24.8");
+    expect((await balance(b)).toString()).toBe("15");
+    const mp = await prisma.matchPlayer.findFirstOrThrow({ where: { userId: b, match: { code: created.code } } });
+    expect(mp.status).toBe("FORFEITED");
+  }, 30_000);
+
+  it("reconexión a tiempo conserva la partida", async () => {
+    await prisma.systemConfig.update({ where: { id: 1 }, data: { disconnectTimeoutSec: 40 } });
+    const [a, b] = [await makeUser(20), await makeUser(20)];
+    const pa = player(a, false);
+    const pb = player(b, false);
+    const created = await pa.emit("room:create", { mode: "PVP", rule: "BLOCK", bet: 3 });
+    await pb.emit("room:join", { code: created.code });
+    await pb.waitFor((s) => s.status === "ACTIVE");
+    const handBefore = pb.state!.view!.myHand;
+
+    pb.socket.close();
+    await pa.waitFor((s) => s.players.some((p) => p.seat === 1 && p.disconnectDeadline !== null), 5000);
+    const pb2 = player(b, false); // vuelve con un socket nuevo
+    const back = await pb2.waitFor((s) => s.status === "ACTIVE");
+    expect(back.view!.myHand).toEqual(handBefore);
+    await pa.waitFor((s) => s.players.every((p) => p.connected && p.disconnectDeadline === null), 5000);
+    // limpieza: cancelar para no dejar fondos bloqueados
+    await manager.leaveRoom(a);
+  }, 30_000);
+
+  it("no filtra información: el snapshot del rival no contiene mis fichas", async () => {
+    const [a, b] = [await makeUser(20), await makeUser(20)];
+    const pa = player(a, false);
+    const pb = player(b, false);
+    const created = await pa.emit("room:create", { mode: "PVP", rule: "DRAW", bet: 2 });
+    await pb.emit("room:join", { code: created.code });
+    await pa.waitFor((s) => s.status === "ACTIVE");
+    await pb.waitFor((s) => s.status === "ACTIVE");
+    const jsonB = JSON.stringify(pb.state);
+    for (const t of pa.state!.view!.myHand) expect(jsonB).not.toContain(JSON.stringify(t));
+    expect(pb.state!.view!.tileCounts).toEqual([7, 7]);
+    await manager.leaveRoom(a);
+  }, 30_000);
+
+  it("apuesta mínima PvP configurable: rechaza por debajo y acepta el mínimo", async () => {
+    const uid = await makeUser(20);
+    const p = player(uid, false);
+    const low = await p.emit("room:create", { mode: "PVP", rule: "BLOCK", bet: 1 });
+    expect(low.ok).toBe(false);
+    expect(low.error).toContain("mínima");
+    const ok = await p.emit("room:create", { mode: "PVP", rule: "BLOCK", bet: 2 });
+    expect(ok.ok).toBe(true);
+    await p.emit("room:leave");
+  });
+
+  it("tiempo de turno agotado: pierde la mano y el rival cobra", async () => {
+    await prisma.systemConfig.update({ where: { id: 1 }, data: { turnTimeoutSec: 1 } });
+    resetConfigCache();
+    try {
+      const [a, b] = [await makeUser(20), await makeUser(20)];
+      const pa = player(a, false);
+      const pb = player(b, false);
+      const created = await pa.emit("room:create", { mode: "PVP", rule: "BLOCK", bet: 5, target: "ONE_HAND" });
+      await pb.emit("room:join", { code: created.code });
+      const active = await pa.waitFor((s) => s.status === "ACTIVE" && s.turnDeadline !== null);
+      expect(active.turnDeadline! - active.serverTime).toBeGreaterThan(0);
+      const turnSeat = active.view!.turn;
+
+      const fin = await pa.waitFinished(); // nadie juega: vence el turno
+      expect(fin.result!.winnerTeam).toBe(1 - turnSeat);
+      const [balA, balB] = [await balance(a), await balance(b)];
+      const [win, lose] = turnSeat === 0 ? [balB, balA] : [balA, balB];
+      expect(win.toString()).toBe("24.8");
+      expect(lose.toString()).toBe("15");
+    } finally {
+      await prisma.systemConfig.update({ where: { id: 1 }, data: { turnTimeoutSec: 0 } });
+      resetConfigCache();
+    }
+  }, 30_000);
+
+  it("dos turnos agotados seguidos del mismo jugador: pierde la partida", async () => {
+    await prisma.systemConfig.update({ where: { id: 1 }, data: { turnTimeoutSec: 1 } });
+    resetConfigCache();
+    try {
+      const [a, b] = [await makeUser(20), await makeUser(20)];
+      const pa = player(a, false);
+      const pb = player(b, false);
+      const created = await pa.emit("room:create", { mode: "PVP", rule: "BLOCK", bet: 5, target: "BEST_OF_3" });
+      await pb.emit("room:join", { code: created.code });
+      const fin = await pa.waitFinished(60_000); // 3 manos sin jugar: X, Y, X → X pierde por 2 tiempos agotados
+      expect(fin.result!.kind).toBe("WINNER");
+      expect(fin.view!.outcome!.reason).toBe("FORFEIT");
+    } finally {
+      await prisma.systemConfig.update({ where: { id: 1 }, data: { turnTimeoutSec: 0 } });
+      resetConfigCache();
+    }
+  }, 60_000);
+
+  it("2v2: el creador elige los equipos; solo él puede moverlos", async () => {
+    const ids = [await makeUser(20), await makeUser(20), await makeUser(20), await makeUser(20)];
+    const [c, p1, p2, p3] = ids.map((id) => player(id, false));
+    const created = await c.emit("room:create", { mode: "PVP", format: "TWO_V_TWO", rule: "BLOCK", bet: 2 });
+    expect(created.ok).toBe(true);
+
+    // p1 pide el equipo del creador (team 0) → asiento 2 ; p2 el rival (team 1) → asiento 1
+    expect((await p1.emit("room:join", { code: created.code, team: 0 })).ok).toBe(true);
+    expect((await p2.emit("room:join", { code: created.code, team: 1 })).ok).toBe(true);
+    const seatOf = async (p: TestPlayer) => (await p.waitFor((s) => s.players.length >= 3)).mySeat;
+    expect(await seatOf(p1)).toBe(2);
+    expect(await seatOf(p2)).toBe(1);
+    expect((await p3.emit("room:join", { code: created.code, team: 0 })).error).toBe("Ese equipo está lleno");
+
+    // un no creador no puede mover
+    expect((await p1.emit("room:move", { seat: 2, team: 1 })).ok).toBe(false);
+    // el creador pasa a p1 al equipo rival: team 1 tiene el asiento 3 libre
+    expect((await c.emit("room:move", { seat: 2, team: 1 })).ok).toBe(true);
+    await p1.waitFor((s) => s.mySeat === 3);
+    const dbSeats = await prisma.matchPlayer.findMany({ where: { match: { code: created.code } }, orderBy: { seat: "asc" } });
+    expect(dbSeats.map((x) => [x.seat, x.team])).toEqual([[0, 0], [1, 1], [3, 1]]);
+    // equipo rival ya tiene 2: no se puede mover a otro ahí
+    expect((await c.emit("room:move", { seat: 0, team: 1 })).error).toBe("Ese equipo está lleno");
+
+    // p3 entra al equipo del creador (asiento 2) y arranca la partida
+    expect((await p3.emit("room:join", { code: created.code, team: 0 })).ok).toBe(true);
+    const st = await c.waitFor((s) => s.status === "ACTIVE");
+    expect(st.view!.numPlayers).toBe(4);
+    await c.emit("room:leave");
+  }, 30_000);
+});

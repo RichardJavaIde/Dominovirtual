@@ -1,0 +1,3 @@
+-- AlterTable
+ALTER TABLE "SystemConfig" ADD COLUMN     "pvpMinBet" DECIMAL(14,2) NOT NULL DEFAULT 1,
+ADD COLUMN     "turnTimeoutSec" INTEGER NOT NULL DEFAULT 45;

@@ -1,0 +1,314 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  USER
+  ADMIN
+}
+
+enum TransactionType {
+  WELCOME_BONUS
+  ADMIN_DEPOSIT
+  ADMIN_WITHDRAW
+  BET_LOCK
+  BET_WIN
+  BET_REFUND
+  HOUSE_FEE
+  DEPOSIT
+  WITHDRAW_HOLD
+  WITHDRAW_RELEASE
+}
+
+enum Permission {
+  MANAGE_CREDITS
+  REVIEW_DEPOSITS
+  REVIEW_WITHDRAWALS
+  MANAGE_CONFIG
+  MANAGE_BANK_ACCOUNTS
+  VIEW_METRICS
+  MANAGE_ADMINS
+}
+
+enum RequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum WithdrawalStatus {
+  PENDING
+  PAID
+  REJECTED
+  CANCELLED
+}
+
+enum BankAccountType {
+  SAVINGS
+  CHECKING
+}
+
+enum MatchMode {
+  PVE
+  PVP
+}
+
+enum MatchFormat {
+  ONE_V_ONE
+  TWO_V_TWO
+}
+
+enum DominoRule {
+  DRAW
+  BLOCK
+}
+
+enum MatchTarget {
+  ONE_HAND
+  BEST_OF_3
+  POINTS_100
+  POINTS_200
+}
+
+enum MatchStatus {
+  WAITING
+  ACTIVE
+  FINISHED
+  CANCELLED
+}
+
+enum MatchResult {
+  WINNER
+  DRAW
+}
+
+enum PlayerStatus {
+  ACTIVE
+  DISCONNECTED
+  FORFEITED
+  LEFT
+}
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String    @unique
+  emailVerified DateTime?
+  image         String?
+  role          Role      @default(USER)
+  balance       Decimal   @default(0) @db.Decimal(14, 2)
+  // Parte del saldo que viene de bonos: se puede jugar pero NO retirar (siempre <= balance)
+  bonusBalance  Decimal   @default(0) @db.Decimal(14, 2)
+  // Qué puede hacer cada admin (solo aplica si role = ADMIN)
+  permissions   Permission[] @default([])
+  createdAt     DateTime  @default(now())
+
+  accounts       Account[]
+  transactions   Transaction[]
+  matchPlayers   MatchPlayer[]
+  createdMatches Match[]       @relation("MatchCreator")
+  bankAccount    BankAccount?
+  deposits       DepositRequest[]
+  withdrawals    WithdrawalRequest[]
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Transaction {
+  id             String          @id @default(cuid())
+  userId         String
+  type           TransactionType
+  amount         Decimal         @db.Decimal(14, 2)
+  balanceAfter   Decimal         @db.Decimal(14, 2)
+  matchId        String?
+  adminId        String?
+  note           String?
+  idempotencyKey String?         @unique
+  createdAt      DateTime        @default(now())
+
+  user  User   @relation(fields: [userId], references: [id])
+  match Match? @relation(fields: [matchId], references: [id])
+
+  @@index([userId, createdAt])
+  @@index([matchId])
+}
+
+model SystemConfig {
+  id                   Int      @id @default(1)
+  houseRtpPercent      Decimal  @default(40) @db.Decimal(5, 2)
+  pvpFeePercent        Decimal  @default(2) @db.Decimal(5, 2)
+  disconnectTimeoutSec Int      @default(40)
+  houseMinBet          Decimal  @default(1) @db.Decimal(14, 2)
+  houseMaxBet          Decimal  @default(10) @db.Decimal(14, 2)
+  welcomeBonus         Decimal  @default(10) @db.Decimal(14, 2)
+  // Segundos por turno antes de perder la mano (0 = sin límite)
+  turnTimeoutSec       Int      @default(45)
+  // Apuesta mínima en partidas PvP
+  pvpMinBet            Decimal  @default(1) @db.Decimal(14, 2)
+  // Billetera (1 crédito = 1 peso dominicano)
+  minDeposit           Decimal  @default(100) @db.Decimal(14, 2)
+  maxDeposit           Decimal  @default(100000) @db.Decimal(14, 2)
+  maxPendingDeposits   Int      @default(3)
+  minWithdrawal        Decimal  @default(100) @db.Decimal(14, 2)
+  maxWithdrawalPerRequest Decimal @default(50000) @db.Decimal(14, 2)
+  maxWithdrawalPerDay  Decimal  @default(100000) @db.Decimal(14, 2)
+  // Antifraude: exige al menos una recarga aprobada para poder retirar
+  withdrawRequiresDeposit Boolean @default(true)
+  updatedAt            DateTime @updatedAt
+}
+
+model Match {
+  id                String       @id @default(cuid())
+  code              String?      @unique
+  mode              MatchMode
+  format            MatchFormat  @default(ONE_V_ONE)
+  rule              DominoRule
+  target            MatchTarget  @default(ONE_HAND)
+  rulesConfig       Json?
+  betAmount         Decimal      @db.Decimal(14, 2)
+  pot               Decimal      @default(0) @db.Decimal(14, 2)
+  feeAmount         Decimal      @default(0) @db.Decimal(14, 2)
+  feePercentApplied Decimal?     @db.Decimal(5, 2)
+  status            MatchStatus  @default(WAITING)
+  result            MatchResult?
+  winnerTeam        Int?
+  houseWon          Boolean?
+  createdById       String
+  createdAt         DateTime     @default(now())
+  startedAt         DateTime?
+  finishedAt        DateTime?
+
+  createdBy    User          @relation("MatchCreator", fields: [createdById], references: [id])
+  players      MatchPlayer[]
+  transactions Transaction[]
+
+  @@index([status])
+  @@index([mode, finishedAt])
+}
+
+model MatchPlayer {
+  id        String       @id @default(cuid())
+  matchId   String
+  userId    String?
+  isHouse   Boolean      @default(false)
+  seat      Int
+  team      Int
+  status    PlayerStatus @default(ACTIVE)
+  betLocked Decimal      @default(0) @db.Decimal(14, 2)
+  // Parte de la apuesta que salió del saldo de bono (vuelve a bono si hay reembolso)
+  bonusLocked Decimal    @default(0) @db.Decimal(14, 2)
+  payout    Decimal      @default(0) @db.Decimal(14, 2)
+
+  match Match @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  user  User? @relation(fields: [userId], references: [id])
+
+  @@unique([matchId, seat])
+  @@unique([matchId, userId])
+}
+
+// Cuenta bancaria del usuario donde se le depositan los retiros (una por usuario)
+model BankAccount {
+  id             String          @id @default(cuid())
+  userId         String          @unique
+  bankCode       String
+  accountType    BankAccountType
+  accountNumber  String
+  holderName     String
+  holderDocument String          // cédula, 11 dígitos
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// Cuentas de la plataforma a las que el usuario hace la transferencia
+model PlatformBankAccount {
+  id             String          @id @default(cuid())
+  bankCode       String
+  accountType    BankAccountType
+  accountNumber  String
+  holderName     String
+  holderDocument String?
+  active         Boolean         @default(true)
+  createdAt      DateTime        @default(now())
+}
+
+model DepositRequest {
+  id                String        @id @default(cuid())
+  userId            String
+  platformAccountId String?
+  amountDeclared    Decimal       @db.Decimal(14, 2) // lo que el usuario dice haber transferido
+  reference         String?       // nº de transferencia/comprobante
+  proofKey          String        // archivo en el almacenamiento privado
+  proofMime         String
+  status            RequestStatus @default(PENDING)
+  creditsApproved   Decimal?      @db.Decimal(14, 2) // lo que el admin decide acreditar
+  reviewedById      String?
+  reviewedAt        DateTime?
+  rejectReason      String?
+  adminNote         String?
+  createdAt         DateTime      @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([status, createdAt])
+  @@index([userId, createdAt])
+}
+
+model WithdrawalRequest {
+  id               String           @id @default(cuid())
+  userId           String
+  amount           Decimal          @db.Decimal(14, 2)
+  status           WithdrawalStatus @default(PENDING)
+  // Copia de los datos bancarios al momento de pedir (si luego los edita, esta no cambia)
+  bankCode         String
+  accountType      BankAccountType
+  accountNumber    String
+  holderName       String
+  holderDocument   String
+  paymentReference String?          // nº de transferencia que hizo el admin
+  reviewedById     String?
+  reviewedAt       DateTime?
+  rejectReason     String?
+  createdAt        DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([status, createdAt])
+  @@index([userId, createdAt])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  actorId   String
+  action    String
+  entity    String
+  entityId  String?
+  data      Json?
+  createdAt DateTime @default(now())
+
+  @@index([entity, entityId])
+  @@index([actorId, createdAt])
+}

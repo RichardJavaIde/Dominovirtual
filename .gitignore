@@ -39,3 +39,11 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+/src/generated/prisma
+
+# comprobantes de transferencias (privados)
+/storage
+
+# plantilla de variables (sin secretos) sí se versiona
+!.env.example
