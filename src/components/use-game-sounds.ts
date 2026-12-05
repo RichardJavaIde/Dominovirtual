@@ -10,16 +10,18 @@ const TITLE_ALERT = "🎲 ¡Tu turno!";
  * Sonidos y avisos de la partida a partir de lo que cambia en `view`:
  * ficha nueva en la mesa, nueva mano repartida, robar/pasar, tu turno (sonido + vibración + título de la pestaña).
  */
-export function useGameSounds(view: PublicView, dealDelayMs: number) {
+export function useGameSounds(view: PublicView, dealDelayMs: number, intro: boolean) {
+  const started = useRef(false);
   const prev = useRef({ board: view.board.length, hand: view.handNumber, mine: view.myHand.length, turn: view.isMyTurn && view.handStatus === "playing", boneyard: view.boneyardCount, resultShown: false });
   const original = useRef<string | null>(null);
 
-  // Reparto inicial de la partida: suena al empezar (tras la presentación, si la hay).
+  // Inicio de la partida: la presentación y el reparto se programan en el reloj del audio, a la par de las animaciones.
   useEffect(() => {
     initSound();
-    if (view.board.length > 0) return;
-    const t = setTimeout(() => playSound("deal"), dealDelayMs);
-    return () => clearTimeout(t);
+    if (started.current || view.board.length > 0) return;
+    started.current = true;
+    if (intro) playSound("intro");
+    playSound("deal", dealDelayMs);
     // solo al montar: es el primer reparto
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

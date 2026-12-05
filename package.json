@@ -9,7 +9,7 @@
     "lint": "eslint",
     "test": "vitest run",
     "seed": "tsx prisma/seed.ts",
-    "test:int": "cross-env RUN_DB_TESTS=1 vitest run src/server/game.int.test.ts src/server/wallet.int.test.ts --fileParallelism=false"
+    "test:int": "cross-env RUN_DB_TESTS=1 vitest run src/server/game.int.test.ts src/server/wallet.int.test.ts src/server/error-report.int.test.ts --fileParallelism=false"
   },
   "dependencies": {
     "@auth/prisma-adapter": "^2.11.3",

@@ -27,6 +27,7 @@ import {
   teamOf,
   timeoutMatchHand,
 } from "@/domino";
+import { INTRO } from "@/lib/game-intro";
 import { type SettleSummary, InsufficientFundsError, cancelMatch, getConfig, getConfigCached, lockStakes, settleMatch } from "./ledger";
 
 const D = Prisma.Decimal;
@@ -40,6 +41,8 @@ export const timing = {
   botDelayMs: 900,
   passDelayMs: 700,
   nextHandDelayMs: 4000,
+  /** Presentación de inicio: nadie puede jugar antes (0 en los tests). */
+  introMs: INTRO.totalMs + INTRO.serverGraceMs,
   waitingTtlMs: 15 * 60_000,
   closedRoomKeepMs: 60_000,
   settleRetryMs: 2000,
@@ -104,6 +107,8 @@ interface Room {
   expiresAt: number | null;
   /** Hora (ms) en que arranca la siguiente mano, mientras se espera entre manos. */
   nextHandAt: number | null;
+  /** Hora (ms) hasta la que dura la presentación de inicio: antes no se puede jugar. */
+  playableAt: number | null;
   seats: (SeatState | null)[];
   status: "WAITING" | "ACTIVE" | "FINISHED";
   match: MatchState | null;
@@ -141,6 +146,8 @@ export interface RoomSnapshot {
   expiresAt: number | null;
   /** Cuándo arranca la siguiente mano (ms, reloj del servidor); null si no se está esperando. */
   nextHandAt: number | null;
+  /** Hasta cuándo dura la presentación de inicio (ms, reloj del servidor); null si ya no aplica. */
+  startsAt: number | null;
   mySeat: number;
   players: { seat: number; team: number; name: string; isHouse: boolean; isCreator: boolean; connected: boolean; disconnectDeadline: number | null }[];
   /** Hora (ms, reloj del servidor) en que vence el turno actual; null si no aplica. */
@@ -199,6 +206,7 @@ export class RoomManager {
       isPrivate: room.isPrivate,
       expiresAt: room.status === "WAITING" ? room.expiresAt : null,
       nextHandAt: room.nextHandAt,
+      startsAt: room.playableAt,
       mySeat: seat.seat,
       players: room.seats
         .filter((s): s is SeatState => !!s)
@@ -347,6 +355,7 @@ export class RoomManager {
       createdAt: Date.now(),
       expiresAt: null,
       nextHandAt: null,
+      playableAt: null,
       seats: Array.from({ length: numPlayers }, () => null),
       status: "WAITING",
       match: null,
@@ -439,6 +448,7 @@ export class RoomManager {
     this.lobbyChanged(); // ya no admite más jugadores: sale de la lista
     if (room.mode === "PVE") room.houseMode = await this.pickHouseMode();
     room.match = createMatch(room.config);
+    room.playableAt = timing.introMs > 0 ? Date.now() + timing.introMs : null;
     room.rev++;
     await this.afterChange(room);
   }
@@ -466,6 +476,7 @@ export class RoomManager {
       if (!seat || room.status !== "ACTIVE" || !room.match || room.match.status !== "playing") {
         throw new GameError("La partida no está en juego");
       }
+      if (room.playableAt && Date.now() < room.playableAt) throw new GameError("La partida empieza en un momento…");
       let action: Action;
       if (raw.type === "play") {
         if (!raw.tile) throw new GameError("Falta la ficha");
@@ -528,6 +539,20 @@ export class RoomManager {
     const seat = room.seats[turn];
     const info = getTurnInfo(m.hand);
     const rev = room.rev;
+
+    // Presentación de inicio: ni el bot, ni el pase automático ni el reloj de turno arrancan hasta que termine.
+    const wait = room.playableAt ? room.playableAt - Date.now() : 0;
+    if (wait > 0) {
+      room.autoTimer = setTimeout(
+        () =>
+          void this.run(room, async () => {
+            if (room.rev !== rev || room.status !== "ACTIVE") return;
+            await this.scheduleAuto(room);
+          }).catch((e) => console.error("[rooms] intro", e)),
+        wait,
+      );
+      return;
+    }
 
     if (!seat?.isHouse && !info.mustPass) return this.armTurnTimer(room, turn, rev);
 

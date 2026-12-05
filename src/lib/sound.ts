@@ -3,8 +3,9 @@
  * Solo funciona en el navegador; en el servidor todo son funciones vacías. El silencio se recuerda en este dispositivo.
  */
 import { useSyncExternalStore } from "react";
+import { DEAL_LAND_MS, DEAL_STEP_MS, INTRO } from "./game-intro";
 
-export type SoundName = "place" | "deal" | "draw" | "pass" | "turn" | "win" | "lose" | "tie";
+export type SoundName = "intro" | "place" | "deal" | "draw" | "pass" | "turn" | "win" | "lose" | "tie";
 
 const KEY = "domino:muted";
 const listeners = new Set<() => void>();
@@ -60,7 +61,7 @@ function audio(): AudioContext | null {
 }
 
 /** Llamar una vez al montar la partida: engancha el primer toque para activar el audio. */
-export function initSound() {
+export function initSound(): void {
   if (!browser() || hooked) return;
   hooked = true;
   const unlock = () => void audio();
@@ -101,18 +102,31 @@ function clack(c: AudioContext, at: number, strength = 1) {
   tone(c, 170, at, 0.07, { type: "triangle", gain: 0.25 * strength, to: 90 });
 }
 
-export function playSound(name: SoundName) {
+/** `delayMs`: cuándo debe sonar a partir de ahora (se programa en el reloj del audio, que no se atrasa como un setTimeout). */
+export function playSound(name: SoundName, delayMs = 0) {
   if (isMuted()) return;
   const c = audio();
   if (!c) return;
-  const t = c.currentTime + 0.01;
+  const t = c.currentTime + 0.02 + delayMs / 1000;
   switch (name) {
     case "place":
       clack(c, t);
       break;
     case "deal":
-      for (let i = 0; i < 6; i++) clack(c, t + i * 0.11, 0.5);
+      // Un clac por ficha, justo cuando cada una llega a su sitio (mismo ritmo que la animación del reparto).
+      for (let i = 0; i < 7; i++) clack(c, t + (DEAL_LAND_MS + i * DEAL_STEP_MS) / 1000, 0.5);
       break;
+    case "intro": {
+      const at = (ms: number) => t + ms / 1000;
+      // barrido brillante al abrir la mesa
+      [392, 523, 659, 784].forEach((fr, i) => tone(c, fr, at(i * 110), 0.5, { type: "triangle", gain: 0.1 }));
+      tone(c, 80, at(INTRO.vsAt), 0.7, { type: "sine", gain: 0.35, to: 45 }); // golpe grave del VS
+      clack(c, at(INTRO.vsAt), 1.2);
+      [1568, 2093].forEach((fr, i) => tone(c, fr, at(INTRO.potAt + i * 90), 0.5, { type: "sine", gain: 0.09 })); // monedas del pozo
+      INTRO.countAt.forEach((ms, i) => tone(c, i === 2 ? 880 : 660, at(ms), 0.18, { type: "square", gain: 0.06 })); // 3 · 2 · 1
+      [523, 659, 784, 1047].forEach((fr) => tone(c, fr, at(INTRO.goAt), 0.9, { type: "triangle", gain: 0.1 })); // ¡A jugar!
+      break;
+    }
     case "draw":
       clack(c, t, 0.6);
       tone(c, 520, t + 0.03, 0.06, { gain: 0.08 });

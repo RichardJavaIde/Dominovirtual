@@ -162,6 +162,7 @@ export function FinishScreen({ room }: { room: RoomSnapshot }) {
           onClick={() => {
             clearRoom();
             router.push("/play");
+            router.refresh();
           }}
         >
           Volver al lobby

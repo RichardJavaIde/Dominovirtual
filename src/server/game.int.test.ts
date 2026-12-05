@@ -94,7 +94,7 @@ describe.skipIf(!RUN)("E2E sockets + créditos (BD real)", () => {
   const balance = async (id: string) => (await prisma.user.findUniqueOrThrow({ where: { id } })).balance;
 
   beforeAll(async () => {
-    setTiming({ botDelayMs: 3, passDelayMs: 3, nextHandDelayMs: 3, settleRetryMs: 50 });
+    setTiming({ botDelayMs: 3, passDelayMs: 3, nextHandDelayMs: 3, settleRetryMs: 50, introMs: 0 });
     originalConfig = await prisma.systemConfig.findUniqueOrThrow({ where: { id: 1 } });
     // Valores conocidos para los cálculos del test
     await prisma.systemConfig.update({
@@ -192,6 +192,27 @@ describe.skipIf(!RUN)("E2E sockets + créditos (BD real)", () => {
     }
     expect(seen.filter((s) => s.view?.status === "playing").every((s) => s.nextHandAt === null)).toBe(true);
   }, 90_000);
+
+  it("presentación de inicio: nadie puede jugar hasta que termine, ni el bot", async () => {
+    setTiming({ introMs: 1200 });
+    try {
+      const uid = await makeUser(20);
+      const p = player(uid);
+      const created = await p.emit("room:create", { mode: "PVE", rule: "BLOCK", bet: 2, target: "ONE_HAND" });
+      expect(created.ok).toBe(true);
+      const s = await p.waitFor((x) => x.status === "ACTIVE");
+      expect(s.startsAt).toBeGreaterThan(s.serverTime); // todavía en presentación
+      const early = await p.emit("game:action", { type: "pass" });
+      expect(early.ok).toBe(false);
+      expect(String((early as { error?: string }).error)).toContain("empieza");
+      expect(s.view!.board).toHaveLength(0); // ni el bot jugó antes de tiempo
+      await new Promise((r) => setTimeout(r, 1500));
+      const after = await p.emit("room:sync");
+      expect(after.ok).toBe(true);
+    } finally {
+      setTiming({ introMs: 0 });
+    }
+  }, 30_000);
 
   it("PvP 1v1: bloquea, paga el pozo con 2% de comisión o devuelve en empate", async () => {
     const [a, b] = [await makeUser(20), await makeUser(20)];

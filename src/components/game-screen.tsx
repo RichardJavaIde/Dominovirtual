@@ -10,8 +10,10 @@ import { emitAck } from "@/lib/socket-emit";
 import type { RoomSnapshot } from "@/server/rooms";
 import { DominoTile, type TileState } from "./domino-tile";
 import { SideSeat, TopSeat } from "./game-seats";
+import { INTRO } from "@/lib/game-intro";
 import { ConnectionOverlay } from "./connection-overlay";
 import { useGameSounds } from "./use-game-sounds";
+import { useCountdown } from "./use-countdown";
 import { setMuted, useMuted } from "@/lib/sound";
 import { GameTable } from "./game-table";
 import { HandResultSheet } from "./hand-result-sheet";
@@ -69,8 +71,11 @@ function Board({ room, view }: { room: RoomSnapshot; view: PublicView }) {
   const [intro] = useState(() => view.handNumber === 1 && view.board.length === 0 && !introSeen(room.code));
   const [introOn, setIntroOn] = useState(intro);
   const endIntro = useCallback(() => setIntroOn(false), []); // estable: si cambiara en cada render, el temporizador de la presentación se reiniciaría
-  const dealBase = view.handNumber === 1 && intro ? INTRO_MS - 700 : 0;
-  useGameSounds(view, dealBase);
+  const dealBase = view.handNumber === 1 && intro ? INTRO.dealAt : 0;
+  useGameSounds(view, dealBase, intro);
+  // Mientras dura la presentación (y el margen del servidor) nadie puede lanzar fichas.
+  const startsIn = useCountdown(room.startsAt, room.serverTime, 250);
+  const locked = introOn || (startsIn !== null && startsIn > 0);
 
   const n = view.numPlayers;
   const playing = view.handStatus === "playing";
@@ -108,7 +113,7 @@ function Board({ room, view }: { room: RoomSnapshot; view: PublicView }) {
   }
 
   function tapTile(t: Tile) {
-    if (!view.isMyTurn || !playing) return;
+    if (locked || !view.isMyTurn || !playing) return;
     const key = tileKey(t);
     if (!playable.has(key)) return setNotice("Esa ficha no encaja en ningún extremo");
     setNotice("");
@@ -240,7 +245,7 @@ function Board({ room, view }: { room: RoomSnapshot; view: PublicView }) {
           key={view.handNumber}
           hand={hand}
           baseDelay={dealBase}
-          stateOf={(key) => (!view.isMyTurn || !playing ? "normal" : key === selected && active ? "selected" : playable.has(key) ? "playable" : "dim")}
+          stateOf={(key) => (locked || !view.isMyTurn || !playing ? "normal" : key === selected && active ? "selected" : playable.has(key) ? "playable" : "dim")}
           onTap={tapTile}
         />
       </div>
@@ -249,6 +254,11 @@ function Board({ room, view }: { room: RoomSnapshot; view: PublicView }) {
       <ConnectionOverlay />
       {view.status === "between_hands" && view.handResult && <HandResultSheet room={room} view={view} />}
       {introOn && <StartIntro room={room} view={view} onDone={endIntro} />}
+      {!introOn && startsIn !== null && startsIn > 0 && (
+        <div role="status" className="anim-fade-in absolute inset-x-0 top-1/3 z-40 text-center">
+          <p className="mx-auto w-fit rounded-full bg-felt-950/90 px-5 py-2 text-lg font-bold text-gold">La partida empieza en {Math.ceil(startsIn / 1000)}…</p>
+        </div>
+      )}
     </div>
   );
 }
@@ -341,7 +351,6 @@ function MyHand({ hand, baseDelay, stateOf, onTap }: { hand: Tile[]; baseDelay: 
 
 // ---------------------------------------------------------------- presentación
 
-const INTRO_MS = 3400;
 const introKey = (code: string) => `domino:intro:${code}`;
 const introSeen = (code: string) => {
   try {
@@ -351,20 +360,24 @@ const introSeen = (code: string) => {
   }
 };
 
-/** "Jugador A  VS  Jugador B", el pozo y un "¡A jugar!" al estilo de una mesa de casino. Se puede saltar con un toque. */
+/** "Jugador A  VS  Jugador B", el pozo y un "¡A jugar!" al estilo de una mesa de casino. */
 function StartIntro({ room, view, onDone }: { room: RoomSnapshot; view: PublicView; onDone: () => void }) {
   const [leaving, setLeaving] = useState(false);
+  const [count, setCount] = useState<number | null>(null); // 3, 2, 1, 0 = "¡A jugar!"
   useEffect(() => {
     try {
       sessionStorage.setItem(introKey(room.code), "1");
     } catch {
       /* sin almacenamiento: la presentación podría repetirse al recargar, no pasa nada */
     }
-    const out = setTimeout(() => setLeaving(true), INTRO_MS - 400);
-    const end = setTimeout(onDone, INTRO_MS);
+    const out = setTimeout(() => setLeaving(true), INTRO.totalMs - 400);
+    const end = setTimeout(onDone, INTRO.totalMs);
+    // cuenta atrás 3 · 2 · 1 y "¡A jugar!" (se actualiza solo desde temporizadores)
+    const steps = [...INTRO.countAt.map((ms, i) => setTimeout(() => setCount(3 - i), ms)), setTimeout(() => setCount(0), INTRO.goAt)];
     return () => {
       clearTimeout(out);
       clearTimeout(end);
+      steps.forEach(clearTimeout);
     };
   }, [room.code, onDone]);
 
@@ -377,7 +390,6 @@ function StartIntro({ room, view, onDone }: { room: RoomSnapshot; view: PublicVi
   return (
     <div
       role="presentation"
-      onClick={onDone}
       className={`absolute inset-0 z-50 flex flex-col items-center justify-center gap-6 overflow-hidden bg-felt-950/95 px-6 ${leaving ? "anim-fade-out" : "anim-fade-in"}`}
     >
       <div className="anim-spotlight pointer-events-none absolute left-1/2 top-1/2 size-[130vmax] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[radial-gradient(circle,rgba(212,175,55,0.35)_0%,transparent_55%)]" />
@@ -388,20 +400,24 @@ function StartIntro({ room, view, onDone }: { room: RoomSnapshot; view: PublicVi
         <div className="anim-slide-left w-full text-ivory" style={{ animationDelay: "300ms" }}>
           {side(mine)}
         </div>
-        <span className="anim-pop text-5xl font-black text-gold [text-shadow:0_0_24px_rgba(212,175,55,0.9)]" style={{ animationDelay: "900ms" }}>
+        <span className="anim-pop text-5xl font-black text-gold [text-shadow:0_0_24px_rgba(212,175,55,0.9)]" style={{ animationDelay: `${INTRO.vsAt}ms` }}>
           VS
         </span>
         <div className="anim-slide-right w-full text-ivory" style={{ animationDelay: "600ms" }}>
           {side(theirs)}
         </div>
       </div>
-      <div className="anim-pop relative text-center" style={{ animationDelay: "1500ms" }}>
+      <div className="anim-pop relative text-center" style={{ animationDelay: `${INTRO.potAt}ms` }}>
         <p className="text-xs uppercase tracking-widest text-ivory-dim">Pozo</p>
         <p className="text-4xl font-black tabular-nums text-gold [text-shadow:0_0_18px_rgba(212,175,55,0.7)]">{formatMoney(room.pot)}</p>
       </div>
-      <p className="anim-pop relative text-3xl font-black uppercase tracking-widest text-ivory" style={{ animationDelay: "2300ms" }}>
-        ¡A jugar!
-      </p>
+      <div className="relative h-24 text-center" aria-live="polite">
+        {count !== null && (
+          <p key={count} className={`anim-pop font-black uppercase text-gold [text-shadow:0_0_24px_rgba(212,175,55,0.9)] ${count === 0 ? "text-4xl tracking-widest text-ivory" : "text-7xl"}`}>
+            {count === 0 ? "¡A jugar!" : count}
+          </p>
+        )}
+      </div>
     </div>
   );
 }
