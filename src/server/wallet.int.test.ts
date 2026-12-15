@@ -16,6 +16,7 @@ import { drainNotify } from "./notify";
 import { ForbiddenError } from "./permissions";
 import { PAGE_SIZE, getTransactionsPage } from "./wallet-history";
 import { getAdminDepositsPage, getAdminWithdrawalsPage, getPendingCounts, listAllPlatformAccounts } from "./admin-queries";
+import { dayKeyOf, resolvePeriod } from "@/lib/date-range";
 import { getAuditPage, getConfigForAdmin, getMetrics } from "./admin-control";
 import { getUserDetail, getUsersPage } from "./admin-users";
 import {
@@ -333,10 +334,25 @@ describe.skipIf(!RUN)("Billetera (BD real)", () => {
       const w = await createWithdrawal(u, 120);
       await reviewWithdrawal(SA, w.id, { action: "pay", reference: "BANK-1" });
       const after = await getMetrics(SA);
-      expect(D(after.deposits.approvedTotal).minus(before.deposits.approvedTotal).toString()).toBe("300");
-      expect(D(after.withdrawals.paidTotal).minus(before.withdrawals.paidTotal).toString()).toBe("120");
-      expect(after.users.total).toBeGreaterThan(before.users.total);
-      expect(D(after.house.total).toString()).toBe(D(after.house.pveProfit).plus(after.house.pvpFees).toString());
+      expect(D(after.period.deposits.approved).minus(before.period.deposits.approved).toString()).toBe("300");
+      expect(D(after.period.withdrawals.paid).minus(before.period.withdrawals.paid).toString()).toBe("120");
+      expect(after.now.users).toBeGreaterThan(before.now.users);
+      expect(D(after.period.house.total).toString()).toBe(D(after.period.house.pveProfit).plus(after.period.house.pvpFees).toString());
+      expect(after.days).toEqual([]); // sin periodo no hay desglose
+
+      // Con periodo: «hoy» (RD) incluye lo recién hecho y el desglose lo muestra en su día
+      const today = dayKeyOf(Date.now());
+      const p = resolvePeriod({ desde: today })!;
+      const day = await getMetrics(SA, p);
+      expect(day.days).toHaveLength(1);
+      expect(day.days[0].day).toBe(today);
+      expect(D(day.days[0].deposits).gte(300)).toBe(true);
+      expect(D(day.period.deposits.approved).toString()).toBe(D(day.days[0].deposits).toString());
+      // un periodo en el pasado lejano no ve nada
+      const old = await getMetrics(SA, resolvePeriod({ desde: "2020-01-01", hasta: "2020-01-31" })!);
+      expect(old.days).toEqual([]);
+      expect(old.period.deposits.approved).toBe("0");
+      expect(old.period.matches.finished).toBe(0);
     }, 30_000);
 
     it("auditoría: exige MANAGE_ADMINS y lista lo último con quién lo hizo y el antes/después", async () => {

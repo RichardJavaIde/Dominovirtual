@@ -5,7 +5,7 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { AUDIT_TYPES, type AuditRange, type AuditType } from "@/lib/audit-labels";
-import { rangeStart } from "@/lib/date-range";
+import { dayKeyOf, rangeStart } from "@/lib/date-range";
 import { getConfig } from "./ledger";
 import { requirePermission } from "./permissions";
 import { PAGE_SIZE, type Page } from "./wallet-history";
@@ -32,64 +32,126 @@ export async function getConfigForAdmin(adminId: string): Promise<ConfigView> {
 
 // ================================================================== métricas
 
-export interface Metrics {
-  users: { total: number; newWeek: number };
-  /** Créditos que hoy tienen los usuarios en su saldo (lo que la plataforma "debe"). */
-  circulating: string;
-  deposits: { approvedTotal: string; approvedToday: string; pending: number };
-  withdrawals: { paidTotal: string; paidToday: string; pending: number; pendingAmount: string };
-  matches: { finished: number; today: number };
-  house: { pveProfit: string; pvpFees: string; total: string };
+/** Un día (hora de RD) con actividad dentro del periodo consultado. */
+export interface DayRow {
+  day: string;
+  matches: number;
+  deposits: string;
+  withdrawals: string;
+  newUsers: number;
+  /** Ganancia de la casa ese día (vs La Casa + comisiones PvP). */
+  house: string;
 }
 
-const startOfToday = () => {
-  const d = new Date();
-  d.setHours(0, 0, 0, 0);
-  return d;
-};
+export interface Metrics {
+  /** Fotos del momento: no dependen del periodo. */
+  now: { users: number; circulating: string; depositsPending: number; withdrawalsPending: number; withdrawalsPendingAmount: string };
+  /** Actividad dentro del periodo (todo el tiempo si no se indica). */
+  period: {
+    newUsers: number;
+    matches: { finished: number; pve: number; pvp: number };
+    deposits: { approved: string; count: number };
+    withdrawals: { paid: string; count: number };
+    house: { pveProfit: string; pvpFees: string; total: string };
+  };
+  /** Desglose por día (más reciente primero); vacío si no se pidió un periodo. */
+  days: DayRow[];
+}
+
 const dec = (v: Prisma.Decimal | null | undefined) => v ?? new Prisma.Decimal(0);
 
-export async function getMetrics(adminId: string): Promise<Metrics> {
+/** `from` incluido, `to` excluido. Sin periodo = todo el tiempo. */
+export async function getMetrics(adminId: string, period?: { from: Date; to: Date } | null): Promise<Metrics> {
   await requirePermission(adminId, "VIEW_METRICS");
-  const today = startOfToday();
-  const week = new Date(Date.now() - 7 * 86_400_000);
+  const range = period ? { gte: period.from, lt: period.to } : undefined; // undefined = sin filtro
 
   const [
-    usersTotal, usersWeek, balances,
-    depAll, depToday, depPending,
-    wdAll, wdToday, wdPending,
-    finished, finishedToday, pveWon, pveLost, fees,
+    usersTotal, newUsers, balances, depPending, wdPending,
+    dep, wd, byMode, pveWon, pveLost, fees,
   ] = await Promise.all([
     prisma.user.count(),
-    prisma.user.count({ where: { createdAt: { gte: week } } }),
+    prisma.user.count({ where: { createdAt: range } }),
     prisma.user.aggregate({ _sum: { balance: true } }),
-    prisma.depositRequest.aggregate({ where: { status: "APPROVED" }, _sum: { creditsApproved: true } }),
-    prisma.depositRequest.aggregate({ where: { status: "APPROVED", reviewedAt: { gte: today } }, _sum: { creditsApproved: true } }),
     prisma.depositRequest.count({ where: { status: "PENDING" } }),
-    prisma.withdrawalRequest.aggregate({ where: { status: "PAID" }, _sum: { amount: true } }),
-    prisma.withdrawalRequest.aggregate({ where: { status: "PAID", reviewedAt: { gte: today } }, _sum: { amount: true } }),
     prisma.withdrawalRequest.aggregate({ where: { status: "PENDING" }, _sum: { amount: true }, _count: true }),
-    prisma.match.count({ where: { status: "FINISHED" } }),
-    prisma.match.count({ where: { status: "FINISHED", finishedAt: { gte: today } } }),
+    prisma.depositRequest.aggregate({ where: { status: "APPROVED", reviewedAt: range }, _sum: { creditsApproved: true }, _count: true }),
+    prisma.withdrawalRequest.aggregate({ where: { status: "PAID", reviewedAt: range }, _sum: { amount: true }, _count: true }),
+    prisma.match.groupBy({ by: ["mode"], where: { status: "FINISHED", finishedAt: range }, _count: true }),
     // Contra La Casa: si ella gana, se queda con la apuesta del jugador; si pierde, paga una igual.
-    prisma.match.aggregate({ where: { status: "FINISHED", mode: "PVE", houseWon: true }, _sum: { betAmount: true } }),
-    prisma.match.aggregate({ where: { status: "FINISHED", mode: "PVE", houseWon: false }, _sum: { betAmount: true } }),
-    prisma.match.aggregate({ where: { status: "FINISHED", mode: "PVP" }, _sum: { feeAmount: true } }),
+    prisma.match.aggregate({ where: { status: "FINISHED", mode: "PVE", houseWon: true, finishedAt: range }, _sum: { betAmount: true } }),
+    prisma.match.aggregate({ where: { status: "FINISHED", mode: "PVE", houseWon: false, finishedAt: range }, _sum: { betAmount: true } }),
+    prisma.match.aggregate({ where: { status: "FINISHED", mode: "PVP", finishedAt: range }, _sum: { feeAmount: true } }),
   ]);
 
   const pve = dec(pveWon._sum.betAmount).minus(dec(pveLost._sum.betAmount));
   const pvp = dec(fees._sum.feeAmount);
+  const count = (mode: "PVE" | "PVP") => byMode.find((r) => r.mode === mode)?._count ?? 0;
+
   return {
-    users: { total: usersTotal, newWeek: usersWeek },
-    circulating: dec(balances._sum.balance).toString(),
-    deposits: { approvedTotal: dec(depAll._sum.creditsApproved).toString(), approvedToday: dec(depToday._sum.creditsApproved).toString(), pending: depPending },
-    withdrawals: {
-      paidTotal: dec(wdAll._sum.amount).toString(), paidToday: dec(wdToday._sum.amount).toString(),
-      pending: wdPending._count, pendingAmount: dec(wdPending._sum.amount).toString(),
+    now: {
+      users: usersTotal,
+      circulating: dec(balances._sum.balance).toString(),
+      depositsPending: depPending,
+      withdrawalsPending: wdPending._count,
+      withdrawalsPendingAmount: dec(wdPending._sum.amount).toString(),
     },
-    matches: { finished, today: finishedToday },
-    house: { pveProfit: pve.toString(), pvpFees: pvp.toString(), total: pve.plus(pvp).toString() },
+    period: {
+      newUsers,
+      matches: { finished: count("PVE") + count("PVP"), pve: count("PVE"), pvp: count("PVP") },
+      deposits: { approved: dec(dep._sum.creditsApproved).toString(), count: dep._count },
+      withdrawals: { paid: dec(wd._sum.amount).toString(), count: wd._count },
+      house: { pveProfit: pve.toString(), pvpFees: pvp.toString(), total: pve.plus(pvp).toString() },
+    },
+    days: period ? await dailyBreakdown(period) : [],
   };
+}
+
+/** Agrupa por día de República Dominicana lo ocurrido en el periodo (solo días con actividad). */
+async function dailyBreakdown(period: { from: Date; to: Date }): Promise<DayRow[]> {
+  const [matches, deposits, withdrawals, users] = await Promise.all([
+    prisma.match.findMany({
+      where: { status: "FINISHED", finishedAt: { gte: period.from, lt: period.to } },
+      select: { finishedAt: true, mode: true, houseWon: true, betAmount: true, feeAmount: true },
+    }),
+    prisma.depositRequest.findMany({
+      where: { status: "APPROVED", reviewedAt: { gte: period.from, lt: period.to } },
+      select: { reviewedAt: true, creditsApproved: true },
+    }),
+    prisma.withdrawalRequest.findMany({
+      where: { status: "PAID", reviewedAt: { gte: period.from, lt: period.to } },
+      select: { reviewedAt: true, amount: true },
+    }),
+    prisma.user.findMany({ where: { createdAt: { gte: period.from, lt: period.to } }, select: { createdAt: true } }),
+  ]);
+
+  const rows = new Map<string, { matches: number; deposits: Prisma.Decimal; withdrawals: Prisma.Decimal; newUsers: number; house: Prisma.Decimal }>();
+  const row = (d: Date | null) => {
+    const key = dayKeyOf((d ?? period.from).getTime());
+    let r = rows.get(key);
+    if (!r) rows.set(key, (r = { matches: 0, deposits: dec(null), withdrawals: dec(null), newUsers: 0, house: dec(null) }));
+    return r;
+  };
+  for (const m of matches) {
+    const r = row(m.finishedAt);
+    r.matches++;
+    if (m.mode === "PVE") {
+      if (m.houseWon === true) r.house = r.house.plus(m.betAmount);
+      else if (m.houseWon === false) r.house = r.house.minus(m.betAmount);
+    } else r.house = r.house.plus(dec(m.feeAmount));
+  }
+  for (const d of deposits) {
+    const r = row(d.reviewedAt);
+    r.deposits = r.deposits.plus(dec(d.creditsApproved));
+  }
+  for (const w of withdrawals) {
+    const r = row(w.reviewedAt);
+    r.withdrawals = r.withdrawals.plus(w.amount);
+  }
+  for (const u of users) row(u.createdAt).newUsers++;
+
+  return [...rows.entries()]
+    .sort(([a], [b]) => (a < b ? 1 : -1))
+    .map(([day, r]) => ({ day, matches: r.matches, deposits: r.deposits.toString(), withdrawals: r.withdrawals.toString(), newUsers: r.newUsers, house: r.house.toString() }));
 }
 
 // ================================================================= auditoría

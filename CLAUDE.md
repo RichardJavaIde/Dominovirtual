@@ -78,7 +78,7 @@ Next.js (App Router) + React + TypeScript + Tailwind · Socket.io · PostgreSQL 
 
 ### Panel admin (`/admin/*`)
 - Páginas: hub, `deposits`, `withdrawals`, `accounts`, `config`, `metrics`, `audit`, `users`, `users/[id]`. Rutas `/api/admin/audit|queue|users` (paginadas) y `/api/wallet/history`, `/api/notifications`, `/api/deposits`.
-- Server: `admin-queries.ts` (colas + contadores), `admin-control.ts` (`getConfigForAdmin`, `getMetrics`, `getAuditPage`), `admin-users.ts` (`getUsersPage`, `getUserDetail`: cada bloque de la ficha depende del permiso de quien mira; sin datos bancarios), `wallet-history.ts`.
+- Server: `admin-queries.ts` (colas + contadores), `admin-control.ts` (`getConfigForAdmin`, `getMetrics(adminId, period?)` con desglose por día, `getAuditPage`; el periodo de Métricas viaja en la URL `?desde&hasta` o `?mes` y se resuelve con `resolvePeriod` de `lib/date-range.ts`, días en hora RD, máx. 366), `admin-users.ts` (`getUsersPage`, `getUserDetail`: cada bloque de la ficha depende del permiso de quien mira; sin datos bancarios), `wallet-history.ts`.
 - Acciones de dinero y de config en `server/wallet.ts` (`manualAdjust`, `updateSystemConfig`, `setAdminAccess`, `audit()`); server actions en `app/(app)/admin/actions.ts`.
 
 ### Notificaciones (`server/notify.ts`)
