@@ -3,7 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { updateConfigAction } from "@/app/(app)/admin/actions";
-import { CONFIG_LABELS } from "@/lib/audit-labels";
+import { CONFIG_HELP, CONFIG_LABELS } from "@/lib/audit-labels";
 import type { ConfigField, ConfigView } from "@/server/admin-control";
 import { Button, Card, Input } from "./ui";
 
@@ -54,17 +54,19 @@ export function ConfigForm({ initial }: { initial: ConfigView }) {
         <Card key={g.title} className="space-y-3">
           <h2 className="font-semibold">{g.title}</h2>
           {g.fields.map((k) => (
-            <Input
-              key={k}
-              id={k}
-              label={CONFIG_LABELS[k]}
-              inputMode="decimal"
-              value={values[k]}
-              onChange={(e) => {
-                setOk(false);
-                setValues((v) => ({ ...v, [k]: e.target.value.replace(",", ".") }));
-              }}
-            />
+            <div key={k} className="space-y-1">
+              <Input
+                id={k}
+                label={CONFIG_LABELS[k]}
+                inputMode="decimal"
+                value={values[k]}
+                onChange={(e) => {
+                  setOk(false);
+                  setValues((v) => ({ ...v, [k]: e.target.value.replace(",", ".") }));
+                }}
+              />
+              {CONFIG_HELP[k] && <p className="text-xs text-ivory-dim">{CONFIG_HELP[k]}</p>}
+            </div>
           ))}
           {g.title === "Retiros" && (
             <label className="flex min-h-11 items-center gap-3 text-sm">

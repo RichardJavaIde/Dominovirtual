@@ -15,7 +15,7 @@ export const AUDIT_LABELS: Record<string, string> = {
 
 /** Etiquetas de los campos de configuración (pantalla y auditoría). */
 export const CONFIG_LABELS: Record<string, string> = {
-  houseRtpPercent: "Retorno al jugador vs La Casa (%)",
+  houseRtpPercent: "Partidas que gana el jugador vs La Casa (%)",
   pvpFeePercent: "Comisión PvP (%)",
   disconnectTimeoutSec: "Espera por desconexión (s)",
   turnTimeoutSec: "Tiempo por turno (s, 0 = sin límite)",
@@ -30,6 +30,14 @@ export const CONFIG_LABELS: Record<string, string> = {
   maxWithdrawalPerRequest: "Retiro máximo por solicitud",
   maxWithdrawalPerDay: "Retiro máximo por día",
   withdrawRequiresDeposit: "Exigir una recarga aprobada para retirar",
+};
+
+/** Explicaciones cortas que se muestran bajo algunos campos de configuración. */
+export const CONFIG_HELP: Record<string, string> = {
+  houseRtpPercent:
+    "Es el % de partidas contra La Casa que deberían ganar los jugadores (no el % del dinero devuelto). Antes de cada partida La Casa elige jugar «flojo» (deja ganar) con esa probabilidad, o jugar «fuerte» en el resto. " +
+    "Se corrige con las últimas 50 partidas de todos los jugadores (con menos de 10 usa el valor tal cual). No garantiza el resultado: el reparto también pesa. " +
+    "Como el que gana cobra el doble de su apuesta, con 40 % el jugador recupera en promedio el 80 % de lo que apuesta (0,40 × 2) y La Casa se queda con el 20 %.",
 };
 
 /** Filtros de la auditoría por tipo de acción (se usan en pantalla y en el servidor). */

@@ -250,7 +250,8 @@ function doPlay(s: HandState, seat: number, tile: Tile, side?: Side): HandState 
     if (chosen === "right" && !fitsRight) throw new DominoError("No encaja a la derecha");
 
     // Capicúa: la ficha que te deja sin fichas encajaba en ambos extremos (mesa con ≥2 fichas).
-    const isCapicua = hand.length === 1 && l === r && s.board.length >= 2 && hasNumber(mine, l);
+    // Cuenta tanto con extremos iguales (3…3 y ficha 3-5) como distintos (3…5 y ficha 3-5).
+    const isCapicua = hand.length === 1 && s.board.length >= 2 && fitsLeft && fitsRight;
 
     if (chosen === "left") {
       // el lado derecho de la ficha debe tocar el extremo izquierdo actual

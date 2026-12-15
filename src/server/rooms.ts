@@ -315,10 +315,10 @@ export class RoomManager {
     const dbUser = await prisma.user.findUniqueOrThrow({ where: { id: user.id }, select: { balance: true } });
     if (dbUser.balance.lt(bet)) throw new GameError("Saldo insuficiente");
 
-    // PvE: siempre 1 vs 1 y sin bonos; la meta sí se elige.
+    // PvE: siempre 1 vs 1; la meta y los bonos (puntos extra) sí se eligen, también contra La Casa.
     const format = pve ? "ONE_V_ONE" : input.format;
-    const target = input.target; // también contra La Casa se puede elegir la meta (mejor de 3, 100 o 200 puntos)
-    const bonuses = pve ? { openingDoubleSix: 0, pasoCorrido: 0, capicua: 0 } : input.bonuses;
+    const target = input.target;
+    const bonuses = input.bonuses;
     const numPlayers = format === "TWO_V_TWO" ? 4 : 2;
     const code = await this.newCode();
 

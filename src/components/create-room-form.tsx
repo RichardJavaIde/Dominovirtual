@@ -24,6 +24,14 @@ type Target = "ONE_HAND" | "BEST_OF_3" | "POINTS_100" | "POINTS_200";
 const opts = <T extends string>(labels: Record<string, string>, keys: T[]) => keys.map((value) => ({ value, label: labels[value] }));
 const QUICK_BETS = [10, 50, 100, 500];
 
+type BonusKey = "openingDoubleSix" | "pasoCorrido" | "capicua";
+const DEFAULT_BONUS = 25;
+const BONUS_INFO: { key: BonusKey; title: string; help: string }[] = [
+  { key: "openingDoubleSix", title: "Salir con el doble seis", help: "Quien abre la primera mano con el 6-6 recibe los puntos extra." },
+  { key: "pasoCorrido", title: "Paso corrido", help: "Juegas una ficha, todos los demás pasan y te toca otra vez: ganas los puntos extra al jugar esa segunda ficha." },
+  { key: "capicua", title: "Capicúa", help: "Ganas la mano (te quedas sin fichas) con una última ficha que encaja en los dos extremos de la mesa, por ejemplo extremos 2 y 3 y tu ficha 2-3." },
+];
+
 function Group({ title, help, children }: { title: string; help?: string; children: React.ReactNode }) {
   return (
     <div className="space-y-1">
@@ -44,7 +52,11 @@ export function CreateRoomForm({ limits }: { limits: RoomLimits }) {
   const [target, setTarget] = useState<Target>("ONE_HAND");
   const [bet, setBet] = useState("");
   const [isPrivate, setPrivate] = useState(false);
-  const [bonus, setBonus] = useState({ openingDoubleSix: "", pasoCorrido: "", capicua: "" });
+  const [bonus, setBonus] = useState<Record<BonusKey, { on: boolean; pts: string }>>({
+    openingDoubleSix: { on: false, pts: String(DEFAULT_BONUS) },
+    pasoCorrido: { on: false, pts: String(DEFAULT_BONUS) },
+    capicua: { on: false, pts: String(DEFAULT_BONUS) },
+  });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -72,7 +84,11 @@ export function CreateRoomForm({ limits }: { limits: RoomLimits }) {
       target,
       bet: n,
       private: !pve && isPrivate,
-      bonuses: pve ? undefined : { openingDoubleSix: num(bonus.openingDoubleSix), pasoCorrido: num(bonus.pasoCorrido), capicua: num(bonus.capicua) },
+      bonuses: {
+        openingDoubleSix: bonus.openingDoubleSix.on ? num(bonus.openingDoubleSix.pts) : 0,
+        pasoCorrido: bonus.pasoCorrido.on ? num(bonus.pasoCorrido.pts) : 0,
+        capicua: bonus.capicua.on ? num(bonus.capicua.pts) : 0,
+      },
     });
     setBusy(false);
     if (!res.ok) return setError(res.error);
@@ -147,17 +163,45 @@ export function CreateRoomForm({ limits }: { limits: RoomLimits }) {
               <span className="text-ivory-dim">No aparece en la lista; solo entra quien tenga el código.</span>
             </span>
           </label>
-          <details className="group">
-            <summary className="flex min-h-11 cursor-pointer items-center text-sm font-medium">Opciones avanzadas: puntos extra</summary>
-            <div className="space-y-3 pt-2">
-              <p className="text-xs text-ivory-dim">Puntos que se suman por jugadas especiales. Déjalo vacío para no usarlos (0 a 100).</p>
-              <Input id="b1" label="Salir con el doble seis" inputMode="numeric" placeholder="0" value={bonus.openingDoubleSix} onChange={(e) => setBonus({ ...bonus, openingDoubleSix: e.target.value.replace(/\D/g, "") })} />
-              <Input id="b2" label="Paso corrido (todos pasan)" inputMode="numeric" placeholder="0" value={bonus.pasoCorrido} onChange={(e) => setBonus({ ...bonus, pasoCorrido: e.target.value.replace(/\D/g, "") })} />
-              <Input id="b3" label="Capicúa (ganar con ficha que encaja en ambos extremos)" inputMode="numeric" placeholder="0" value={bonus.capicua} onChange={(e) => setBonus({ ...bonus, capicua: e.target.value.replace(/\D/g, "") })} />
-            </div>
-          </details>
         </Card>
       )}
+
+      <Card className="space-y-3">
+        <details className="group">
+          <summary className="flex min-h-11 cursor-pointer items-center text-sm font-medium">Puntos extra (bonos): {BONUS_INFO.filter((b) => bonus[b.key].on).length > 0 ? "activados" : "desactivados"}</summary>
+          <div className="space-y-4 pt-2">
+            <p className="text-xs text-ivory-dim">
+              Son puntos que se suman al marcador por jugadas especiales. Por defecto están desactivados. Solo cambian quién gana si la meta es llegar a 100 o 200 puntos;
+              en &quot;Una mano&quot; y &quot;Mejor de 3&quot; gana quien domina o gana más manos, y los bonos solo se muestran.
+            </p>
+            {BONUS_INFO.map((b) => (
+              <div key={b.key} className="space-y-2">
+                <label className="flex min-h-11 items-start gap-3">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 size-5 shrink-0 accent-gold"
+                    checked={bonus[b.key].on}
+                    onChange={(e) => setBonus({ ...bonus, [b.key]: { ...bonus[b.key], on: e.target.checked } })}
+                  />
+                  <span className="text-sm">
+                    <span className="block font-medium">{b.title}</span>
+                    <span className="text-ivory-dim">{b.help}</span>
+                  </span>
+                </label>
+                {bonus[b.key].on && (
+                  <Input
+                    id={`bonus-${b.key}`}
+                    label="Puntos extra (1 a 100)"
+                    inputMode="numeric"
+                    value={bonus[b.key].pts}
+                    onChange={(e) => setBonus({ ...bonus, [b.key]: { ...bonus[b.key], pts: e.target.value.replace(/\D/g, "") } })}
+                  />
+                )}
+              </div>
+            ))}
+          </div>
+        </details>
+      </Card>
 
       {error && (
         <p role="alert" className="text-sm text-danger">

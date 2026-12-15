@@ -185,7 +185,7 @@ AUTH_TRUST_HOST=true
 
 1. **Entra con Google.** Recibes un bono de bienvenida (por defecto 10 créditos, jugable pero no retirable).
 2. **Lobby (`/play`):** ve las salas públicas en espera, únete con un código o crea la tuya.
-3. **Crear sala (`/play/new`):** elige modo (jugadores o La Casa), formato, meta, regla, apuesta y, en PvP, los bonos de puntos.
+3. **Crear sala (`/play/new`):** elige modo (jugadores o La Casa), formato, meta, regla, apuesta y los bonos de puntos (doble seis, paso corrido y capicúa; se activan uno a uno y valen lo que elijas).
 4. **Sala de espera:** comparte el código (hay botón para WhatsApp). En 2 vs 2 el creador reparte los equipos.
 5. **Partida:** al completarse la sala empieza la presentación con cuenta atrás; después se reparten las fichas. Toca una ficha y confirma el extremo para jugarla; si no tienes jugada, robas o pasas.
 6. **Fin:** se liquida el pozo y se actualiza tu saldo.

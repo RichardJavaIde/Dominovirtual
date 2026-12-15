@@ -89,12 +89,38 @@ describe("bonos configurables", () => {
     expect(s.bonusEvents.map((b) => b.type)).toEqual(["CAPICUA"]);
   });
 
-  it("sin capicúa si los extremos son distintos", () => {
+  it("sin capicúa si la ficha solo encaja en un extremo", () => {
     const h = makeHand({
       hands: [[[3, 5]], [[1, 1]]],
       board: [
         { tile: [3, 4], left: 3, right: 4, seat: 1 },
         { tile: [4, 6], left: 4, right: 6, seat: 1 },
+      ],
+      bonuses,
+    });
+    const s = applyAction(h, { type: "play", seat: 0, tile: [3, 5], side: "left" });
+    expect(s.bonusEvents).toEqual([]);
+  });
+
+  it("capicúa con extremos distintos: la ficha es justo la que une ambos (3 … 5 con 3-5)", () => {
+    const h = makeHand({
+      hands: [[[3, 5]], [[1, 1]]],
+      board: [
+        { tile: [3, 4], left: 3, right: 4, seat: 1 },
+        { tile: [4, 5], left: 4, right: 5, seat: 1 },
+      ],
+      bonuses,
+    });
+    const s = applyAction(h, { type: "play", seat: 0, tile: [3, 5], side: "left" });
+    expect(s.bonusEvents.map((b) => b.type)).toEqual(["CAPICUA"]);
+  });
+
+  it("sin capicúa si no es la última ficha", () => {
+    const h = makeHand({
+      hands: [[[3, 5], [1, 2]], [[1, 1]]],
+      board: [
+        { tile: [3, 4], left: 3, right: 4, seat: 1 },
+        { tile: [4, 3], left: 4, right: 3, seat: 1 },
       ],
       bonuses,
     });

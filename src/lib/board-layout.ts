@@ -61,30 +61,41 @@ export function layoutBoard(board: readonly PlacedTile[], anchor: number, width:
     let row = 0;
     let dir: 1 | -1 = startDir;
     let cursor = startEdge;
-    // Justo después de un gancho, un doble no puede ir de pie (chocaría con el gancho): se acuesta.
+    // Eje y del centro de la fila actual (se corre media ficha si un doble cuelga de un gancho).
+    let yc = cy(0);
     let afterHook = false;
     const limitHi = width - pad;
     const limitLo = pad;
     for (const i of indices) {
       const p = board[i];
-      // Un doble de pie solo si detrás aún cabe una ficha acostada y el gancho (si no, el gancho quedaría pegado al costado del doble, como dos fichas en paralelo: no se ve real).
-      const roomNow = dir === 1 ? limitHi - cursor : cursor - limitLo;
-      const standing = isDouble(p) && !afterHook && unit + 2 * unit + unit <= roomNow;
-      const w = standing ? unit : 2 * unit;
+      const dbl = isDouble(p);
       const room = dir === 1 ? limitHi - cursor : cursor - limitLo;
-      if (w + unit <= room) {
+      if (dbl && afterHook) {
+        // Doble justo después de un gancho: va atravesado, colgado del gancho (su centro queda media ficha más allá).
+        yc += down ? unit / 2 : -unit / 2;
+        const x = dir === 1 ? cursor : cursor - unit;
+        lay(i, x, yc - unit, unit, 2 * unit, false, false, row);
+        cursor += dir * unit;
+        afterHook = false;
+        continue;
+      }
+      // Un doble va atravesado (de pie) si detrás aún caben una ficha acostada y el gancho; si no, el propio doble hace el giro.
+      const standing = dbl && 4 * unit <= room;
+      const w = standing ? unit : 2 * unit;
+      if (w + unit <= room && !(dbl && !standing)) {
         // Cabe en la fila (y deja espacio para un posible gancho).
         const x = dir === 1 ? cursor : cursor - w;
-        if (standing) lay(i, x, cy(row) - unit, unit, 2 * unit, false, false, row);
-        else lay(i, x, cy(row) - unit / 2, 2 * unit, unit, dir === flipWhenDir, false, row);
+        if (standing) lay(i, x, yc - unit, unit, 2 * unit, false, false, row);
+        else lay(i, x, yc - unit / 2, 2 * unit, unit, dir === flipWhenDir, false, row);
         cursor += dir * w;
         afterHook = false;
       } else {
         // Gancho: de pie, pegado al final de la fila; la fila siguiente cuelga de él (o se apoya sobre él, si sube).
         const hx = dir === 1 ? cursor : cursor - unit;
-        const hy = down ? cy(row) - unit / 2 : cy(row) + unit / 2 - 2 * unit;
+        const hy = down ? yc - unit / 2 : yc + unit / 2 - 2 * unit;
         lay(i, hx, hy, unit, 2 * unit, false, true, row);
         row += down ? 1 : -1;
+        yc += down ? rowH : -rowH;
         dir = dir === 1 ? -1 : 1;
         cursor = dir === 1 ? hx : hx + unit;
         afterHook = true;
