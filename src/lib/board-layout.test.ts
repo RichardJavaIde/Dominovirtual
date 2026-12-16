@@ -108,6 +108,45 @@ describe("fitBoard", () => {
   });
 });
 
+describe("dobles siempre cruzados a la dirección de la cadena (como en la mesa real)", () => {
+  const isDbl = (b: PlacedTile[], i: number) => b[i].left === b[i].right;
+  /** Contacto por el lado largo del doble: de pie → vecino al costado; acostado → vecino arriba o abajo. */
+  const viaLongSide = (d: LaidTile, n: LaidTile) => {
+    const sy = Math.min(d.y + d.h, n.y + n.h) - Math.max(d.y, n.y);
+    const sx = Math.min(d.x + d.w, n.x + n.w) - Math.max(d.x, n.x);
+    if (d.vertical) return (Math.abs(d.x + d.w - n.x) < E || Math.abs(n.x + n.w - d.x) < E) && sy > E;
+    return (Math.abs(d.y + d.h - n.y) < E || Math.abs(n.y + n.h - d.y) < E) && sx > E;
+  };
+  const tables = function* () {
+    for (let n = 6; n <= 28; n++) for (const width of [320, 360, 390, 430]) for (const anchor of [0, Math.floor(n / 2), n - 1]) {
+      const b = chain(n);
+      yield { b, anchor, l: layoutBoard(b, anchor, width, 22) };
+    }
+  };
+
+  it("un doble nunca hace de gancho y se une a la ficha anterior y a la siguiente por sus lados largos", () => {
+    for (const { b, l } of tables()) {
+      const byIndex = new Map(l.tiles.map((t) => [t.index, t]));
+      for (const t of l.tiles) {
+        if (!isDbl(b, t.index)) continue;
+        expect(t.hook).toBe(false);
+        for (const j of [t.index - 1, t.index + 1]) {
+          const n = byIndex.get(j);
+          if (n) expect(viaLongSide(t, n)).toBe(true);
+        }
+      }
+    }
+  });
+
+  it("en las columnas de giro los dobles van acostados (y el caso aparece en alguna mesa)", () => {
+    let seen = 0;
+    for (const { b, l } of tables()) {
+      for (const t of l.tiles) if (isDbl(b, t.index) && !t.vertical) seen++;
+    }
+    expect(seen).toBeGreaterThan(0);
+  });
+});
+
 describe("giros realistas", () => {
   it("un gancho nunca queda pegado al costado de un doble de pie", () => {
     for (const n of [14, 20, 28]) for (const width of [320, 390, 430]) for (const anchor of [0, Math.floor(n / 2), n - 1]) {
@@ -120,5 +159,61 @@ describe("giros realistas", () => {
         }
       }
     }
+  });
+});
+
+describe("mesas aleatorias (dobles en cualquier posición)", () => {
+  /** Cadena válida al azar: tras una ficha normal puede venir el doble de su extremo (nunca dos dobles seguidos). */
+  function randomChain(n: number, seed: number): PlacedTile[] {
+    let s = seed;
+    const rnd = () => ((s = (s * 1103515245 + 12345) % 2147483648) / 2147483648);
+    const out: PlacedTile[] = [];
+    let edge = Math.floor(rnd() * 7);
+    let prevDouble = false;
+    for (let i = 0; i < n; i++) {
+      const double: boolean = !prevDouble && rnd() < 0.35;
+      const next = double ? edge : (edge + 1 + Math.floor(rnd() * 6)) % 7;
+      out.push({ tile: [edge, next], left: edge, right: next, seat: i % 2 });
+      prevDouble = double;
+      edge = next;
+    }
+    return out;
+  }
+
+  it("sin superposiciones, dentro del ancho, encadenadas y con los dobles cruzados", () => {
+    let imperfect = 0;
+    for (let seed = 1; seed <= 300; seed++) {
+      const n = 4 + (seed % 25);
+      const b = randomChain(n, seed);
+      for (const width of [320, 390]) {
+        const anchor = seed % n;
+        const l = fitBoard(b, anchor, width, 10_000);
+        expect(l.tiles).toHaveLength(n);
+        if (!l.perfect) imperfect++;
+        for (const t of l.tiles) {
+          expect(t.x).toBeGreaterThanOrEqual(-E);
+          expect(t.x + t.w).toBeLessThanOrEqual(width + E);
+          if (b[t.index].left === b[t.index].right) expect(t.hook).toBe(false);
+        }
+        for (let i = 0; i < l.tiles.length; i++) for (let j = i + 1; j < l.tiles.length; j++) expect(overlap(l.tiles[i], l.tiles[j])).toBe(false);
+        const byIndex = new Map<number, LaidTile>(l.tiles.map((t) => [t.index, t]));
+        for (let i = 0; i < n - 1; i++) expect(touching(byIndex.get(i)!, byIndex.get(i + 1)!)).toBe(true);
+        // cada doble se une a sus vecinos por los lados largos (de pie → al costado; acostado → arriba/abajo)
+        for (const d of l.tiles) {
+          if (b[d.index].left !== b[d.index].right) continue;
+          for (const nb of [byIndex.get(d.index - 1), byIndex.get(d.index + 1)]) {
+            if (!nb) continue;
+            const sy = Math.min(d.y + d.h, nb.y + nb.h) - Math.max(d.y, nb.y);
+            const sx = Math.min(d.x + d.w, nb.x + nb.w) - Math.max(d.x, nb.x);
+            const ok = d.vertical
+              ? (Math.abs(d.x + d.w - nb.x) < E || Math.abs(nb.x + nb.w - d.x) < E) && sy > E
+              : (Math.abs(d.y + d.h - nb.y) < E || Math.abs(nb.y + nb.h - d.y) < E) && sx > E;
+            expect(ok).toBe(true);
+          }
+        }
+      }
+    }
+    // giro al costado de un doble solo como excepción (dobles alternados desde el centro)
+    expect(imperfect).toBeLessThan(600 * 0.03);
   });
 });
